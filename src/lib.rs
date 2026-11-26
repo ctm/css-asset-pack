@@ -16,9 +16,10 @@ use {
             },
         },
         rules::{
-            CssRule, Location,
+            CssRule, CssRuleList, Location,
             font_face::{FontFaceProperty, FontFaceRule},
             font_palette_values::FontPaletteValuesProperty,
+            layer::{LayerBlockRule, LayerName},
             view_transition::ViewTransitionProperty,
         },
         stylesheet::{ParserOptions, PrinterOptions, StyleSheet},
@@ -84,6 +85,12 @@ pub enum Error {
     #[cfg(feature = "sasso")]
     #[error("can't parse sass: #{0:?}")]
     CantParseSass(sasso::Error),
+
+    #[error(
+        "can't put `@import {0} layer` in a layer: an anonymous layer has no \
+         name to nest; give it one, as `layer(name)`"
+    )]
+    AnonymousLayerImport(String),
 }
 
 /// A CSS syntax error, located within the CSS that was checked.
@@ -629,6 +636,81 @@ pub fn check_css(css: &str, filename: &str) -> Result<(), CssSyntaxError> {
         loc: None,
         context: DeclarationContext::Properties,
     })
+}
+
+/// `css` with every rule in the cascade layer `layer`, printed minified.
+///
+/// The CSS is parsed as a browser parses it, a rule the parser cannot read
+/// dropped and the rest kept, and its top-level rules are rewritten:
+/// - The `@layer` statements, `@import`s and `@namespace`s that open it stay
+///   first, in their order, since an `@import` or `@namespace` cannot stand
+///   in a layer block. A statement's names and an `@import`'s layer gain
+///   `layer` as their first part, so `@layer a, b` becomes `@layer
+///   layer.a, layer.b` and `@import url(x) layer(a)` becomes
+///   `@import url(x) layer(layer.a)`; an `@import` in no layer goes in
+///   `layer(layer)`, and its `supports()` and media queries stay as written.
+///   An `@import` in an anonymous layer (`@import url(x) layer`) is refused
+///   ([`Error::AnonymousLayerImport`]): a layer of no name cannot be nested
+///   in an `@import`.
+/// - Every other rule goes, in its order, into one `@layer layer { … }`
+///   block, so a `@layer` rule among them names a layer inside `layer`.
+/// - `@charset` is dropped, as the parser drops it.
+///
+/// So no rule of the result is in a layer outside `layer`, nor in none.
+/// CSS with no rules gives the empty string.
+pub fn wrap_in_layer(css: &str, layer: &str) -> Result<String, Error> {
+    let mut sheet = StyleSheet::parse(
+        css,
+        ParserOptions {
+            error_recovery: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| Error::CantParse(e.to_string()))?;
+    let rules = std::mem::take(&mut sheet.rules.0);
+    if rules.is_empty() {
+        return Ok(String::new());
+    }
+    let in_layer = |name: &mut LayerName| name.0.insert(0, layer.to_owned().into());
+    let mut top = Vec::new();
+    let mut body = rules.into_iter().peekable();
+    while let Some(mut rule) = body.next_if(|rule| {
+        matches!(
+            rule,
+            CssRule::LayerStatement(_) | CssRule::Import(_) | CssRule::Namespace(_)
+        )
+    }) {
+        match &mut rule {
+            CssRule::LayerStatement(statement) => statement.names.iter_mut().for_each(in_layer),
+            CssRule::Import(import) => match &mut import.layer {
+                None => import.layer = Some(Some(LayerName(vec![layer.to_owned().into()].into()))),
+                Some(Some(name)) => in_layer(name),
+                Some(None) => return Err(Error::AnonymousLayerImport(import.url.to_string())),
+            },
+            _ => {}
+        }
+        top.push(rule);
+    }
+    let body: Vec<_> = body.collect();
+    if !body.is_empty() {
+        top.push(CssRule::LayerBlock(LayerBlockRule {
+            name: Some(LayerName(vec![layer.to_owned().into()].into())),
+            rules: CssRuleList(body),
+            loc: Location {
+                source_index: 0,
+                line: 0,
+                column: 1,
+            },
+        }));
+    }
+    sheet.rules = CssRuleList(top);
+    Ok(sheet
+        .to_css(PrinterOptions {
+            minify: true,
+            ..Default::default()
+        })
+        .map_err(Error::CantSerialize)?
+        .code)
 }
 
 #[derive(Clone)]
@@ -1445,6 +1527,108 @@ mod tests {
             !data.contains("blob:"),
             "native path must not emit blob: Object URLs, got: {data}"
         );
+        Ok(())
+    }
+
+    // Every rule of a sheet goes in the layer, a `@layer` rule of its own
+    // inside it: one that names `reset` names `pack.reset`. A sheet of no
+    // rules stays empty.
+    #[test]
+    fn wraps_every_rule_in_the_layer() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            wrap_in_layer(
+                "td { text-align: left }\n@layer reset { [hidden] { display: block !important } }\n\
+                 @media (width > 1px) { a { color: red } }",
+                "pack",
+            )?,
+            "@layer pack{td{text-align:left}@layer reset{[hidden]{display:block!important}}\
+             @media (width>1px){a{color:red}}}"
+        );
+        assert_eq!(wrap_in_layer("", "pack")?, "");
+        assert_eq!(wrap_in_layer("/* nothing */\n", "pack")?, "");
+        Ok(())
+    }
+
+    // An `@import` stays first, in the layer, its `supports()` and media
+    // queries as written; one that names a layer names it inside the layer,
+    // and the `@layer` statements before it do too, so the layers' order
+    // among themselves holds. Comments before it are dropped.
+    #[test]
+    fn puts_each_import_in_the_layer() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            wrap_in_layer(
+                "/* a comment */\n@layer a, b.c;\n/* another */\n\
+                 @import url(x.css) screen and (min-width: 10px);\n\
+                 @import \"y.css\" layer(reset) supports(display: grid) print;\n\
+                 @import url(z.css) layer(base.d);\n\
+                 b { color: red }",
+                "pack",
+            )?,
+            "@layer pack.a,pack.b.c;@import \"x.css\" layer(pack) screen and (width>=10px);\
+             @import \"y.css\" layer(pack.reset) supports(display:grid) print;\
+             @import \"z.css\" layer(pack.base.d);@layer pack{b{color:red}}"
+        );
+        assert_eq!(
+            wrap_in_layer("@import url(x.css);", "pack")?,
+            "@import \"x.css\" layer(pack);"
+        );
+        Ok(())
+    }
+
+    // An anonymous layer cannot be named inside another in an `@import`.
+    #[test]
+    fn refuses_an_import_in_an_anonymous_layer() {
+        let error = wrap_in_layer("@import url(x.css) layer;\nb { color: red }", "pack")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`@import x.css layer`"), "{error}");
+    }
+
+    // `@charset` is dropped, at the start or later; a `@namespace` stays at
+    // the top, after the `@import`s, and its prefix still reads inside the
+    // layer.
+    #[test]
+    fn drops_charset_and_keeps_namespace_on_top() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            wrap_in_layer(
+                "@charset \"UTF-8\";\n@import url(x.css);\n\
+                 @namespace svg url(http://www.w3.org/2000/svg);\n\
+                 svg|a { color: red }\n@charset \"UTF-8\";\nb { color: blue }",
+                "pack",
+            )?,
+            "@import \"x.css\" layer(pack);@namespace svg \"http://www.w3.org/2000/svg\";\
+             @layer pack{svg|a{color:red}b{color:#00f}}"
+        );
+        Ok(())
+    }
+
+    // A rule the parser cannot read is dropped, as a browser drops it, and
+    // the rest is kept.
+    #[test]
+    fn drops_what_it_cannot_parse() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            wrap_in_layer(
+                "a { color: red }\n@import url(late.css);\nb { color: red }",
+                "pack"
+            )?,
+            "@layer pack{a{color:red}b{color:red}}"
+        );
+        Ok(())
+    }
+
+    // An asset pack's compiled CSS, here an `@import` of a zip entry alone,
+    // the entry a `data:` URI, keeps that `@import`, in the layer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wraps_an_asset_packs_css() -> Result<(), Box<dyn std::error::Error>> {
+        let zip = Cursor::new(include_bytes!("../test-data/alternate.zip"));
+        let pack = AssetPack::new(zip, "alternate.css")?;
+        let wrapped = wrap_in_layer(pack.data(), "pack")?;
+        assert!(
+            wrapped.starts_with("@import \"data:") && wrapped.ends_with("\" layer(pack);"),
+            "expected the @import in the pack layer, got: {wrapped}"
+        );
+        assert_eq!(wrapped.matches("@import").count(), 1, "{wrapped}");
         Ok(())
     }
 }
