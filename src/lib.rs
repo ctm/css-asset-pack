@@ -158,6 +158,7 @@ pub const KNOWN_UNLISTED_PROPERTIES: &[&str] = &[
     "content",
     "float",
     "font-variant-numeric",
+    "outline-offset",
     "overflow-anchor",
     "pointer-events",
     "position-anchor",
