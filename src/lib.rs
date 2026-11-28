@@ -164,6 +164,7 @@ pub const KNOWN_UNLISTED_PROPERTIES: &[&str] = &[
     "position-anchor",
     "position-area",
     "scrollbar-width",
+    "touch-action",
     "will-change",
 ];
 
@@ -1075,9 +1076,10 @@ mod tests {
     // A value lightningcss cannot parse is a typo unless a `var()`/`env()`
     // reference, a CSS-wide keyword, or a shadow `none` explains it, and an
     // unknown property name is a typo unless KNOWN_UNLISTED_PROPERTIES lists
-    // it — `text-wrap` is real CSS this lightningcss lacks, and is reported
-    // until someone adds it there. An unterminated block is closed at end of
-    // input, and a stray `;` is no declaration at all.
+    // it — `touch-action` is listed, while `text-wrap` is real CSS this
+    // lightningcss lacks, and is reported until someone adds it there. An
+    // unterminated block is closed at end of input, and a stray `;` is no
+    // declaration at all.
     #[test]
     fn reports_declaration_typos() -> Result<(), Box<dyn std::error::Error>> {
         for (css, expected) in [
@@ -1115,6 +1117,7 @@ mod tests {
             ("a { padding-top: env(safe-area-inset-top) }", None),
             ("a { color: rgb(0 0 0 / var(--alpha)) }", None),
             ("a { container-type: inline-size }", None),
+            ("a { touch-action: none }", None),
             ("a { color: red; ; }", None),
             ("a { background: url( }", None),
             ("a { color: red", None),
