@@ -39,7 +39,10 @@ use {
     zip::{ZipArchive, result::ZipError},
 };
 
+mod manifest;
 mod output_check;
+
+pub use manifest::{BuildsOn, MANIFEST, Manifest, PackHost};
 
 // This is needed because the url in an @import isn't visited during a url
 // visit, but if we try to visit Urls and Rules at the same time, then Urls
@@ -150,6 +153,27 @@ pub enum Error {
 
     #[error("the pack's entries are more than the {limit} bytes they may be, unpacked")]
     UnpackedTooLarge { limit: u64 },
+
+    #[error("pack.json is not JSON: {0}")]
+    ManifestSyntax(String),
+
+    #[error("pack.json must hold one JSON object")]
+    ManifestNotObject,
+
+    #[error("pack.json has no `{0}`, which a manifest must have")]
+    ManifestMissing(&'static str),
+
+    #[error("pack.json's `{field}` must be {expected}")]
+    ManifestField {
+        field: String,
+        expected: &'static str,
+    },
+
+    #[error(
+        "pack.json's `builds_on` is `{view}`, which is neither \"none\" nor a \
+         first-party view ({views})"
+    )]
+    UnknownView { view: String, views: String },
 }
 
 /// The most bytes a pack's zip may be (C16 of mb2's
@@ -897,6 +921,31 @@ impl<R: Read + Seek> Builder<R> {
         }
     }
 
+    /// A builder of the pack in the zip `reader` reads, refused when the zip
+    /// is more than [`MAX_PACK_BYTES`].
+    fn of_zip(mut reader: R) -> Result<Self, Error> {
+        use Error::*;
+
+        let size = reader.seek(SeekFrom::End(0)).map_err(CantRead)?;
+        if size > MAX_PACK_BYTES {
+            return Err(PackTooLarge {
+                size,
+                limit: MAX_PACK_BYTES,
+            });
+        }
+        reader.rewind().map_err(CantRead)?;
+        Ok(Self::new(Some(
+            ZipArchive::new(reader).map_err(CantReadZipFile)?,
+        )))
+    }
+
+    /// Whether the pack's zip holds an entry named exactly `name`.
+    fn has_entry(&self, name: &str) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|archive| archive.index_for_name(name).is_some())
+    }
+
     /// The bytes of entry `name`, unpacked, refused when they are more than
     /// [`MAX_ENTRY_BYTES`] or bring the entries read to more than
     /// [`MAX_UNPACKED_BYTES`]. The size a zip declares for an entry is
@@ -1454,6 +1503,9 @@ fn top_level<R: Read + Seek>(
 
 pub struct AssetPack {
     data: String,
+    /// The pack's `pack.json`, `None` for a pack that has none or was
+    /// built by [`AssetPack::new`] or [`AssetPack::from_css`].
+    manifest: Option<Manifest>,
     // Blob Object URLs must be revoked on drop; the native `data:` URIs are
     // self-contained and need no cleanup, so this field only exists on the web.
     #[cfg(target_arch = "wasm32")]
@@ -1496,24 +1548,50 @@ impl AssetPack {
     ///   ([`Error::EntryTooLarge`]), and those entries at most
     ///   [`MAX_UNPACKED_BYTES`] unpacked all told
     ///   ([`Error::UnpackedTooLarge`]).
-    pub fn new<R: Read + Seek>(mut reader: R, top_level: &str) -> Result<Self, Error> {
-        use Error::*;
-
+    pub fn new<R: Read + Seek>(reader: R, top_level: &str) -> Result<Self, Error> {
         if !is_stylesheet(top_level) {
-            return Err(NotAStylesheet(top_level.to_string()));
+            return Err(Error::NotAStylesheet(top_level.to_string()));
         }
-        let size = reader.seek(SeekFrom::End(0)).map_err(CantRead)?;
-        if size > MAX_PACK_BYTES {
-            return Err(PackTooLarge {
-                size,
-                limit: MAX_PACK_BYTES,
-            });
+        Self::compiled(Builder::of_zip(reader)?, top_level, None)
+    }
+
+    /// The pack in the zip `reader` reads, for `host`, compiled as
+    /// [`AssetPack::new`] compiles a pack, its stylesheet the `entry` its
+    /// [`MANIFEST`] names ([`Manifest::parse`]). A zip with no manifest is a
+    /// legacy pack, whose stylesheet is `host`'s default entry. The
+    /// manifest is read as an entry the pack uses, under the same limits,
+    /// and the pack is refused if [`Manifest::parse`] refuses its manifest.
+    pub fn open<R: Read + Seek>(reader: R, host: &PackHost) -> Result<Self, Error> {
+        let mut builder = Builder::of_zip(reader)?;
+        let manifest = if builder.has_entry(MANIFEST) {
+            let json = String::from_utf8(builder.entry(MANIFEST)?).map_err(Error::NotUtf8)?;
+            Some(Manifest::parse(&json, host)?)
+        } else {
+            None
+        };
+        let entry = manifest
+            .as_ref()
+            .map_or(host.default_entry, Manifest::entry)
+            .to_string();
+        if !is_stylesheet(&entry) {
+            return Err(Error::NotAStylesheet(entry));
         }
-        reader.rewind().map_err(CantRead)?;
-        let mut builder = Builder::new(Some(ZipArchive::new(reader).map_err(CantReadZipFile)?));
-        let data = builder.data(top_level)?.try_into().map_err(NotUtf8)?;
+        Self::compiled(builder, &entry, manifest)
+    }
+
+    /// The pack `builder` reads, its stylesheet `top_level`, compiled.
+    fn compiled<R: Read + Seek>(
+        mut builder: Builder<R>,
+        top_level: &str,
+        manifest: Option<Manifest>,
+    ) -> Result<Self, Error> {
+        let data = builder
+            .data(top_level)?
+            .try_into()
+            .map_err(Error::NotUtf8)?;
         Ok(Self {
             data,
+            manifest,
             #[cfg(target_arch = "wasm32")]
             object_urls: builder.into_object_urls(),
         })
@@ -1535,6 +1613,7 @@ impl AssetPack {
         let data = builder.compile_css(css, filename)?;
         Ok(Self {
             data,
+            manifest: None,
             #[cfg(target_arch = "wasm32")]
             object_urls: builder.into_object_urls(),
         })
@@ -1542,6 +1621,11 @@ impl AssetPack {
 
     pub fn data(&self) -> &str {
         &self.data
+    }
+
+    /// The pack's manifest, if [`AssetPack::open`] found one.
+    pub fn manifest(&self) -> Option<&Manifest> {
+        self.manifest.as_ref()
     }
 }
 
@@ -2128,13 +2212,21 @@ mod tests {
         Ok(())
     }
 
-    // The packs this crate's callers ship or test with compile under every
-    // check, the checks on the compiled CSS included, which must not refuse
-    // the compiler's own output: mb2's built-in WYWAE pack, ui_capture's
-    // mini pack and the six skins of the Tauri demo.
+    /// A pack this crate's callers ship or test with.
     #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
-    #[test]
-    fn compiles_the_packs_of_the_tree_it_is_vendored_in() -> Result<(), Box<dyn std::error::Error>>
+    struct VendoredPack {
+        /// Where it is, for an error.
+        name: String,
+        zip: Vec<u8>,
+        /// Its stylesheet entry.
+        entry: &'static str,
+    }
+
+    /// The packs this crate's callers ship or test with: mb2's built-in
+    /// WYWAE pack, ui_capture's mini pack and the six skins of the Tauri
+    /// demo.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    fn packs_of_the_tree_it_is_vendored_in() -> Result<Vec<VendoredPack>, Box<dyn std::error::Error>>
     {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let wywae = format!("{root}/fixtures/packs/wywae");
@@ -2148,22 +2240,206 @@ mod tests {
             .iter()
             .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
             .collect();
-        AssetPack::new(zip_of(&entries)?, "table.scss")?;
+        let mut packs = vec![VendoredPack {
+            name: wywae,
+            zip: zip_of(&entries)?.into_inner(),
+            entry: "table.scss",
+        }];
 
-        let mini = std::fs::read(format!("{root}/ui_capture/test-data/mini-pack.zip"))?;
-        AssetPack::new(Cursor::new(mini), "table.scss")?;
+        let mini = format!("{root}/ui_capture/test-data/mini-pack.zip");
+        packs.push(VendoredPack {
+            zip: std::fs::read(&mini)?,
+            name: mini,
+            entry: "table.scss",
+        });
 
         let skins = concat!(env!("CARGO_MANIFEST_DIR"), "/skinnable-tauri-demo/skins");
-        let mut compiled = 0;
+        let mut paths = Vec::new();
         for entry in std::fs::read_dir(skins)? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "zip") {
-                AssetPack::new(Cursor::new(std::fs::read(&path)?), "styles.css")
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                compiled += 1;
+                paths.push(path);
             }
         }
-        assert_eq!(compiled, 6);
+        assert_eq!(paths.len(), 6);
+        for path in paths {
+            packs.push(VendoredPack {
+                name: path.display().to_string(),
+                zip: std::fs::read(&path)?,
+                entry: "styles.css",
+            });
+        }
+        Ok(packs)
+    }
+
+    // The packs this crate's callers ship or test with compile under every
+    // check, the checks on the compiled CSS included, which must not refuse
+    // the compiler's own output.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn compiles_the_packs_of_the_tree_it_is_vendored_in() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for VendoredPack { name, zip, entry } in packs_of_the_tree_it_is_vendored_in()? {
+            AssetPack::new(Cursor::new(zip), entry).map_err(|e| format!("{name}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    // None of those packs has a manifest, so `open` takes each as a legacy
+    // pack whose stylesheet is the host's default entry, and compiles it to
+    // exactly the CSS `new` does.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn opens_the_packs_of_the_tree_it_is_vendored_in_as_legacy_packs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for VendoredPack { name, zip, entry } in packs_of_the_tree_it_is_vendored_in()? {
+            let host = PackHost {
+                default_entry: entry,
+                views: &[],
+            };
+            let opened = AssetPack::open(Cursor::new(zip.clone()), &host)
+                .map_err(|e| format!("{name}: {e}"))?;
+            let built = AssetPack::new(Cursor::new(zip), entry)?;
+            assert!(opened.manifest().is_none(), "{name}");
+            assert_eq!(opened.data(), built.data(), "{name}");
+        }
+        Ok(())
+    }
+
+    /// mb2's host: its default entry and two of its views, though with a
+    /// `.css` entry, so these tests need no `sasso`.
+    #[cfg(not(target_arch = "wasm32"))]
+    const HOST: PackHost = PackHost {
+        default_entry: "table.css",
+        views: &["graphical", "experimental"],
+    };
+
+    /// A manifest naming `entry`, built on `none`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn manifest_naming(entry: &str) -> String {
+        format!(r#"{{"name": "P", "contract": 1, "entry": "{entry}", "builds_on": "none"}}"#)
+    }
+
+    // A manifest names the stylesheet compiled, and the pack keeps it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_compiles_the_entry_the_manifest_names() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = manifest_naming("felt.css");
+        let pack = AssetPack::open(
+            zip_of(&[
+                ("pack.json", manifest.as_bytes()),
+                ("felt.css", b"a{color:red}"),
+                ("table.css", b"a{color:#00f}"),
+            ])?,
+            &HOST,
+        )?;
+        assert_eq!(pack.data(), "a{color:red}");
+        let manifest = pack.manifest().ok_or("a manifest")?;
+        assert_eq!(manifest.name(), "P");
+        assert_eq!(manifest.entry(), "felt.css");
+        assert_eq!(manifest.builds_on(), &BuildsOn::NoView);
+        Ok(())
+    }
+
+    // A manifest that names no entry takes the host's default entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_defaults_the_manifest_entry() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = r#"{"name": "P", "contract": 1, "builds_on": "graphical"}"#;
+        let pack = AssetPack::open(
+            zip_of(&[
+                ("pack.json", manifest.as_bytes()),
+                ("table.css", b"a{color:#00f}"),
+            ])?,
+            &HOST,
+        )?;
+        assert_eq!(pack.data(), "a{color:#00f}");
+        assert_eq!(
+            pack.manifest().map(Manifest::builds_on),
+            Some(&BuildsOn::View("graphical".to_string()))
+        );
+        Ok(())
+    }
+
+    // A zip with no `pack.json`, spelled exactly, is a legacy pack: its
+    // stylesheet is the host's default entry and it has no manifest.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_takes_a_zip_without_a_manifest_as_legacy() -> Result<(), Box<dyn std::error::Error>> {
+        for entries in [
+            vec![("table.css", b"a{color:#00f}".as_slice())],
+            vec![
+                ("Pack.json", b"not json".as_slice()),
+                ("table.css", b"a{color:#00f}".as_slice()),
+            ],
+        ] {
+            let pack = AssetPack::open(zip_of(&entries)?, &HOST)?;
+            assert_eq!(pack.data(), "a{color:#00f}");
+            assert!(pack.manifest().is_none());
+        }
+        Ok(())
+    }
+
+    // `new` names its stylesheet itself, and reads no manifest.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn new_ignores_a_manifest() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = manifest_naming("felt.css");
+        let pack = AssetPack::new(
+            zip_of(&[
+                ("pack.json", manifest.as_bytes()),
+                ("felt.css", b"a{color:red}"),
+                ("table.css", b"a{color:#00f}"),
+            ])?,
+            "table.css",
+        )?;
+        assert_eq!(pack.data(), "a{color:#00f}");
+        assert!(pack.manifest().is_none());
+        Ok(())
+    }
+
+    // The entry a manifest names must be a stylesheet the zip holds, and a
+    // manifest that is refused, not UTF-8 or too large refuses the pack.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_refuses_a_bad_manifest() -> Result<(), Box<dyn std::error::Error>> {
+        let open =
+            |manifest: &[u8]| -> Result<Result<AssetPack, Error>, Box<dyn std::error::Error>> {
+                Ok(AssetPack::open(
+                    zip_of(&[
+                        ("pack.json", manifest),
+                        ("felt.txt", b"a{color:red}"),
+                        ("table.css", b"a{color:#00f}"),
+                    ])?,
+                    &HOST,
+                ))
+            };
+        assert!(matches!(
+            open(manifest_naming("felt.txt").as_bytes())?,
+            Err(Error::NotAStylesheet(entry)) if entry == "felt.txt"
+        ));
+        assert!(matches!(
+            open(manifest_naming("pack.json").as_bytes())?,
+            Err(Error::NotAStylesheet(entry)) if entry == "pack.json"
+        ));
+        assert!(matches!(
+            open(manifest_naming("absent.css").as_bytes())?,
+            Err(Error::CantFind(_))
+        ));
+        assert!(matches!(
+            open(br#"{"name": "P", "contract": 1, "builds_on": "text"}"#)?,
+            Err(Error::UnknownView { view, .. }) if view == "text"
+        ));
+        assert!(matches!(
+            open(br#"{"name": "P", "contract": [1], "builds_on": "none"}"#)?,
+            Err(Error::ManifestField { field, .. }) if field == "contract"
+        ));
+        assert!(matches!(open(b"\xff{}")?, Err(Error::NotUtf8(_))));
+        let huge = vec![b' '; usize::try_from(MAX_ENTRY_BYTES)? + 1];
+        assert!(matches!(
+            open(&huge)?,
+            Err(Error::EntryTooLarge { name, .. }) if name == "pack.json"
+        ));
         Ok(())
     }
 
