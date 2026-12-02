@@ -43,6 +43,8 @@ use {
 
 mod manifest;
 mod output_check;
+#[cfg(feature = "sasso")]
+mod sass_import;
 
 pub use manifest::{BuildsOn, MANIFEST, Manifest, PackHost};
 
@@ -1058,7 +1060,8 @@ impl<R: Read + Seek> Builder<R> {
     }
 
     /// The CSS of the stylesheet entry `filename`, its Sass compiled when
-    /// it is a Sass entry.
+    /// it is a Sass entry, which may load the pack's other Sass and CSS
+    /// entries and nothing else ([`sass_import::PackImporter`]).
     fn stylesheet_source(&mut self, filename: &str) -> Result<String, Error> {
         let bytes = self.entry(filename)?;
         let is_sass = is_sass(filename);
@@ -1069,7 +1072,15 @@ impl<R: Read + Seek> Builder<R> {
         let css_source = String::from_utf8(bytes).map_err(Error::NotUtf8)?;
         #[cfg(feature = "sasso")]
         let css_source = if is_sass {
-            sasso::compile(&css_source, &sasso::Options::default()).map_err(Error::CantParseSass)?
+            let importer = sass_import::PackImporter::new(self, filename);
+            let compiled = sasso::compile(
+                &css_source,
+                &sasso::Options::default().with_importer(&importer),
+            );
+            if let Some(failure) = importer.into_failure() {
+                return Err(failure);
+            }
+            compiled.map_err(Error::CantParseSass)?
         } else {
             css_source
         };
@@ -1716,6 +1727,11 @@ impl AssetPack {
     ///   [`MAX_STYLESHEET_DEPTH`] deep ([`Error::StylesheetsTooDeep`]), and
     ///   a `@namespace` in a stylesheet that imports or is imported
     ///   ([`Error::NamespaceWithImport`]).
+    /// - A Sass stylesheet's `@use`, `@forward`, `@import` and
+    ///   `meta.load-css()` may load the zip's other Sass and CSS entries,
+    ///   resolved from the loading stylesheet's directory and then from the
+    ///   root of the zip, and nothing outside it; each is read under the
+    ///   limits below, and the CSS they make is checked as the rest is.
     /// - Within an `image()`, `image-set()` or `cross-fade()`, prefixed or
     ///   not, only strings, `url()`s, image functions, gradients, `type()`,
     ///   `calc()`, `min()`, `max()`, `clamp()`, colors and plain values are
@@ -3756,6 +3772,98 @@ mod tests {
         assert!(matches!(
             AssetPack::from_css(&big, "style.css"),
             Err(Error::EntryTooLarge { name, .. }) if name == "style.css"
+        ));
+        Ok(())
+    }
+
+    // A Sass entry loads the pack's other Sass entries: a partial in a
+    // directory by its path from the entry, a sibling of that partial by
+    // its name, a stylesheet by its path from the root of the zip, as a
+    // load path is read, `..` collapsed, and a plain CSS entry, each by
+    // `@use` or `meta.load-css()`, and the url() each holds still names an
+    // entry. Falsification: compiling a Sass entry with no importer, as
+    // before, fails it.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_sass_entry_loads_the_packs_sass_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let pack = AssetPack::new(
+            zip_of(&[
+                (
+                    "packs/one/table.scss",
+                    b"@use \"sass:meta\";\n@use \"../../styles/colours\" as c;\n\
+                      @use \"styles/plain\";\n\
+                      .a { color: c.$ink; background: url(\"static/a.png\"); }\n\
+                      @include meta.load-css(\"part\");\n",
+                ),
+                ("packs/one/_part.scss", b".b { color: blue; }\n"),
+                (
+                    "styles/_colours.scss",
+                    b"@use \"shade\";\n$ink: shade.$dark;\n",
+                ),
+                ("styles/_shade.scss", b"$dark: #123456;\n"),
+                ("styles/plain.css", b".c { color: red; }\n"),
+                ("static/a.png", b"png"),
+            ])?,
+            "packs/one/table.scss",
+        )?;
+        let data = pack.data();
+        for wanted in [".a{", "#123456", ".b{", ".c{"] {
+            assert!(data.contains(wanted), "expected {wanted} in {data}");
+        }
+        assert!(!data.contains("static/a.png"), "{data}");
+        Ok(())
+    }
+
+    // A Sass load that climbs above the root of the zip, or names no entry,
+    // is refused, and a url() in a loaded partial is held to the same rule
+    // as one in the entry. Falsification: `joined` keeping a `..` past the
+    // root, or the partial's CSS escaping the URL pass, fails it.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_sass_load_stays_in_the_pack() -> Result<(), Box<dyn std::error::Error>> {
+        for entry in [&b"@use \"../outside\";\n"[..], b"@use \"missing\";\n"] {
+            let result = AssetPack::new(
+                zip_of(&[("table.scss", entry), ("outside.scss", b"")])?,
+                "table.scss",
+            );
+            assert!(
+                matches!(result, Err(Error::CantParseSass(_))),
+                "{:?}",
+                result.map(|pack| pack.data().to_string())
+            );
+        }
+        let result = AssetPack::new(
+            zip_of(&[
+                ("table.scss", b"@use \"part\";\n"),
+                (
+                    "_part.scss",
+                    b".a { background: url(\"https://example.com/x.png\"); }\n",
+                ),
+            ])?,
+            "table.scss",
+        );
+        assert!(
+            matches!(&result, Err(Error::UnresolvedUrl(url)) if url == "https://example.com/x.png"),
+            "{:?}",
+            result.map(|pack| pack.data().to_string())
+        );
+        Ok(())
+    }
+
+    // A partial a Sass entry loads is read under the entry limits, and the
+    // limit is reported as itself. Falsification: the importer reading the
+    // zip past `Builder::entry`, or reporting only Sass's error, fails it.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_loaded_partial_is_read_under_the_limits() -> Result<(), Box<dyn std::error::Error>> {
+        let big = vec![b' '; usize::try_from(MAX_ENTRY_BYTES)? + 1];
+        let result = AssetPack::new(
+            zip_of(&[("table.scss", b"@use \"big\";\n"), ("_big.scss", &big)])?,
+            "table.scss",
+        );
+        assert!(matches!(
+            result,
+            Err(Error::EntryTooLarge { name, .. }) if name == "_big.scss"
         ));
         Ok(())
     }
