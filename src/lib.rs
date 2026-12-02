@@ -116,14 +116,12 @@ pub enum Error {
     NotAStylesheet(String),
 
     #[error(
-        "`{substitution}()` inside `{function}()`; a browser substitutes it \
-         before it reads the `{function}()`, so a string it yields could be \
-         fetched as a URL that names no entry of the pack"
+        "`{found}` inside `{function}()`; within an image function only \
+         strings, url()s, image functions, gradients, type(), calc(), min(), \
+         max(), clamp(), colors and plain values are accepted, since a \
+         browser could substitute anything else into a string it fetches"
     )]
-    SubstitutionInImage {
-        function: String,
-        substitution: String,
-    },
+    UnlistedInImage { function: String, found: String },
 
     #[error(
         "`{0}(…)` holds something other than one string, so it names no \
@@ -1187,12 +1185,12 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
     // function must hold one string, which is resolved; one that holds
     // anything else is refused.
     //
-    // A browser substitutes a `var()`, `env()` or `attr()` before it reads
-    // the value around it, so one within an `image()`, `image-set()` or
-    // `cross-fade()` could yield a string that is fetched, from a custom
-    // property, a fallback or a `@property` initial value, none of which
-    // is resolved. Such a substitution is refused wherever within those
-    // functions it is.
+    // A browser substitutes a `var()`, an `env()`, an `if()`, a custom
+    // `--f()` and more before it reads the value around it, so one within
+    // an `image()`, `image-set()` or `cross-fade()` could yield a string
+    // that is fetched and was never resolved. Since that family grows,
+    // what may be within those functions is listed instead
+    // ([`unlisted_in_image`]), and anything else is refused.
     fn visit_function(&mut self, function: &mut Function<'i>) -> Result<(), Self::Error> {
         if is_url_function(&function.name) {
             let mut arguments = function
@@ -1213,11 +1211,11 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
             return Ok(());
         }
         if takes_images(&function.name)
-            && let Some(substitution) = substitution_within(&function.arguments)
+            && let Some(found) = unlisted_in_image(&function.arguments, true)
         {
-            return Err(Error::SubstitutionInImage {
+            return Err(Error::UnlistedInImage {
                 function: function.name.to_string(),
-                substitution,
+                found,
             });
         }
         if is_image_function(&function.name) {
@@ -1273,48 +1271,131 @@ fn is_image_function(name: &str) -> bool {
 
 /// Whether a function named `name` takes images: `image()`, `image-set()`
 /// and `cross-fade()`, prefixed or not. A string directly within one may
-/// be fetched, and so may one a `var()`, `env()` or `attr()` within it
-/// yields ([`substitution_within`]).
+/// be fetched, so only what [`unlisted_in_image`] lists may be within it.
 fn takes_images(name: &str) -> bool {
     is_image_function(name) || strip_vendor(&name.to_ascii_lowercase()) == "cross-fade"
 }
 
-/// `name` without a vendor prefix such as `-webkit-`.
+/// `name` without a vendor prefix such as `-webkit-`. A dashed name such
+/// as `--image-set`, an author's, has no vendor prefix.
 fn strip_vendor(name: &str) -> &str {
+    if name.starts_with("--") {
+        return name;
+    }
     name.strip_prefix('-')
         .and_then(|prefixed| prefixed.split_once('-').map(|(_, name)| name))
         .unwrap_or(name)
 }
 
-/// Whether a function named `name` is a substitution, whatever its case:
-/// `var()`, `env()` or `attr()`, which a browser replaces with tokens
-/// before it reads the value around it.
-fn is_substitution(name: &str) -> bool {
-    ["var", "env", "attr"]
-        .iter()
-        .any(|substitution| name.eq_ignore_ascii_case(substitution))
+/// What a function within an image function is ([`in_image`]).
+#[derive(Clone, Copy, PartialEq)]
+enum InImage {
+    /// `url()` or `src()`, which must hold one string or URL, checked as
+    /// any such function is.
+    Url,
+    /// An image function or `type()`: a string directly within it is
+    /// accepted, an image function's being checked as a URL.
+    Strings,
+    /// A gradient, `calc()`, `min()`, `max()`, `clamp()` or a color
+    /// function: no string may be within it.
+    Plain,
+    /// Anything else, refused.
+    Unlisted,
 }
 
-/// The name of the first substitution ([`is_substitution`]) anywhere
-/// within `tokens`, nested in a function's arguments or a color's
-/// components included.
-fn substitution_within(tokens: &TokenList) -> Option<String> {
+/// What a function named `name`, within an image function, is, its name
+/// matched in any case and with a vendor prefix or not.
+fn in_image(name: &str) -> InImage {
+    if is_url_function(name) {
+        return InImage::Url;
+    }
+    if takes_images(name) {
+        return InImage::Strings;
+    }
+    match strip_vendor(&name.to_ascii_lowercase()) {
+        "type" => InImage::Strings,
+        "linear-gradient"
+        | "radial-gradient"
+        | "conic-gradient"
+        | "repeating-linear-gradient"
+        | "repeating-radial-gradient"
+        | "repeating-conic-gradient"
+        | "calc"
+        | "min"
+        | "max"
+        | "clamp"
+        | "rgb"
+        | "rgba"
+        | "hsl"
+        | "hsla"
+        | "hwb"
+        | "lab"
+        | "lch"
+        | "oklab"
+        | "oklch"
+        | "color"
+        | "color-mix"
+        | "light-dark" => InImage::Plain,
+        _ => InImage::Unlisted,
+    }
+}
+
+/// The first thing within `tokens`, the arguments of an image function or
+/// of a function within one, that may not be there, nested ones included:
+/// a string where `strings` is false, a function [`in_image`] does not
+/// list, such as a `var()`, an `if()` or an author's `--f()`, a dashed
+/// ident, or a token other than an ident, a number, a dimension, a hash,
+/// a delim, a comma, whitespace or a bracket. Colors, lengths, angles,
+/// times, resolutions and URLs are accepted. A browser could substitute
+/// what is not listed into a string it fetches, so it is refused, however
+/// harmless it may be.
+fn unlisted_in_image(tokens: &TokenList, strings: bool) -> Option<String> {
     tokens.0.iter().find_map(|token| match token {
-        TokenOrValue::Var(_) => Some("var".to_string()),
-        TokenOrValue::Env(_) => Some("env".to_string()),
-        TokenOrValue::Function(function) if is_substitution(&function.name) => {
-            Some(function.name.to_string())
-        }
-        TokenOrValue::Function(function) => substitution_within(&function.arguments),
+        TokenOrValue::Token(Token::String(string)) => (!strings).then(|| format!("\"{string}\"")),
+        TokenOrValue::Token(Token::Ident(name)) if name.starts_with("--") => Some(name.to_string()),
+        TokenOrValue::Token(
+            Token::UnquotedUrl(_)
+            | Token::Ident(_)
+            | Token::Number { .. }
+            | Token::Percentage { .. }
+            | Token::Dimension { .. }
+            | Token::WhiteSpace(_)
+            | Token::Comma
+            | Token::Delim(_)
+            | Token::Hash(_)
+            | Token::IDHash(_)
+            | Token::ParenthesisBlock
+            | Token::CloseParenthesis,
+        )
+        | TokenOrValue::Color(_)
+        | TokenOrValue::Url(_)
+        | TokenOrValue::Length(_)
+        | TokenOrValue::Angle(_)
+        | TokenOrValue::Time(_)
+        | TokenOrValue::Resolution(_) => None,
+        TokenOrValue::Token(token) => Some(
+            token
+                .to_css_string(PrinterOptions::default())
+                .unwrap_or_else(|_| format!("{token:?}")),
+        ),
         TokenOrValue::UnresolvedColor(color) => match color {
             UnresolvedColor::RGB { alpha, .. } | UnresolvedColor::HSL { alpha, .. } => {
-                substitution_within(alpha)
+                unlisted_in_image(alpha, false)
             }
             UnresolvedColor::LightDark { light, dark } => {
-                substitution_within(light).or_else(|| substitution_within(dark))
+                unlisted_in_image(light, false).or_else(|| unlisted_in_image(dark, false))
             }
         },
-        _ => None,
+        TokenOrValue::Function(function) => match in_image(&function.name) {
+            InImage::Url => None,
+            InImage::Strings => unlisted_in_image(&function.arguments, true),
+            InImage::Plain => unlisted_in_image(&function.arguments, false),
+            InImage::Unlisted => Some(format!("{}()", function.name)),
+        },
+        TokenOrValue::Var(_) => Some("var()".to_string()),
+        TokenOrValue::Env(_) => Some("env()".to_string()),
+        TokenOrValue::DashedIdent(name) => Some(name.to_string()),
+        TokenOrValue::AnimationName(name) => Some(format!("{name:?}")),
     })
 }
 
@@ -1395,17 +1476,19 @@ impl AssetPack {
     ///   and each is compiled ([`Error::NotAStylesheet`],
     ///   [`Error::UnresolvedImport`]); a `data:` @import is refused too,
     ///   since its CSS would escape the compiler.
-    /// - A `var()`, `env()` or `attr()` within an `image()`, `image-set()` or
-    ///   `cross-fade()`, prefixed or not, is refused
-    ///   ([`Error::SubstitutionInImage`]), since what it yields is fetched.
+    /// - Within an `image()`, `image-set()` or `cross-fade()`, prefixed or
+    ///   not, only strings, `url()`s, image functions, gradients, `type()`,
+    ///   `calc()`, `min()`, `max()`, `clamp()`, colors and plain values are
+    ///   accepted ([`Error::UnlistedInImage`]); a browser could substitute
+    ///   anything else, a `var()` or an `if()`, into a string it fetches.
     /// - A comment inside a value lightningcss keeps as written is refused
     ///   ([`Error::CommentInValue`]), since the minified output drops it.
     /// - Each stylesheet's compiled CSS is checked twice more, by a re-parse
     ///   and by a scan of its text, and refused if anything in it could
     ///   fetch a URL that is not an object URL of an entry, an allowed
     ///   `data:` URI or a `#fragment`, if an `@import` in it is not of a
-    ///   stylesheet compiled, or if a `var()`, `env()` or `attr()` is within
-    ///   a function that takes images ([`Error::UnsafeOutput`]).
+    ///   stylesheet compiled, or if a function that takes images holds
+    ///   anything not listed there ([`Error::UnsafeOutput`]).
     /// - An entry is named exactly, from the root of the zip, whichever
     ///   stylesheet names it: no query, no fragment, no `./` or `../`.
     /// - The zip may be at most [`MAX_PACK_BYTES`] ([`Error::PackTooLarge`]),
@@ -2387,14 +2470,20 @@ mod tests {
     // splits a function's name, which the minified output used to join
     // into a `url(`, a backslash before a CR or an FF, and a string a
     // `var()` or `env()` brings into an `image-set()` or a `cross-fade()`
-    // (`SUBSTITUTED_PAYLOADS`).
+    // (`SUBSTITUTED_PAYLOADS`); and the Judge of re2vv.376's, which bring
+    // one in by an `if()`, an author's `--f()` or another function
+    // (`UNLISTED_PAYLOADS`).
     //
     // Falsification: none of the three checks alone keeps this green when
     // the other two are off (re2vv.371-coder.md, "Redesign").
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn refuses_every_judged_payload() -> Result<(), Box<dyn std::error::Error>> {
-        for css in JUDGED_PAYLOADS.iter().chain(SUBSTITUTED_PAYLOADS) {
+        for css in JUDGED_PAYLOADS
+            .iter()
+            .chain(SUBSTITUTED_PAYLOADS)
+            .chain(UNLISTED_PAYLOADS)
+        {
             if let Ok(pack) = pack_of(css)? {
                 return Err(format!("{css}: accepted as {}", pack.data()).into());
             }
@@ -2454,18 +2543,46 @@ mod tests {
          a{background-image:image-set(var(--a) 1x)}",
     ];
 
-    // A `var()`, `env()` or `attr()` anywhere within an `image()`, an
-    // `image-set()` or a `cross-fade()`, prefixed or not, is refused by the
-    // URL pass, the functions named, since what it yields is fetched and
-    // never resolved: each of the third Judge's payloads, and one in any
-    // case, nested in another function or in a parsed value. One outside
-    // such a function is accepted.
+    // The payloads the Judge of mb2's re2vv.376 found the compiler
+    // accepting: a substitution other than a `var()`, `env()` or `attr()`
+    // within an `image-set()`, an `if()`, an author's `--f()` and functions
+    // specced or proposed as substitutions, each of which a browser could
+    // resolve to the string it fetches; and an author's `--image-set()`,
+    // which a vendor-prefix strip once took for `image-set()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    const UNLISTED_PAYLOADS: &[&str] = &[
+        "a{background-image:image-set(if(else: \"https://e.com/x.png\") 1x)}",
+        "a{background-image:image-set(if(media(width > 0): \"https://e.com/x.png\"; \
+         else: \"https://e.com/y.png\") 1x)}",
+        "a{background-image:-webkit-image-set(IF(supports(color:red): \"https://e.com/x.png\") 1x)}",
+        "@function --u() { result: \"https://e.com/x.png\"; } \
+         a{background-image:image-set(--u() 1x)}",
+        "@function --u(--a) { result: var(--a); } \
+         a{background-image:image-set(--u(\"https://e.com/x.png\") 1x)}",
+        "a{background-image:image-set(inherit(--a) 1x)}",
+        "a{background-image:image-set(first-valid(\"https://e.com/x.png\") 1x)}",
+        "a{background-image:image-set(random-item(--x, \"https://e.com/x.png\") 1x)}",
+        "a{background-image:image-set(toggle(\"https://e.com/x.png\") 1x)}",
+        "@function --image-set() { result: \"https://e.com/x.png\"; } \
+         a{background-image:image-set(--image-set() 1x)}",
+    ];
+
+    // Within an `image()`, an `image-set()` or a `cross-fade()`, prefixed
+    // or not, in any case and at any depth, the URL pass accepts only what
+    // `unlisted_in_image` lists, since a browser could substitute anything
+    // else into a string it fetches, which nothing resolved: every payload
+    // of the third Judge and of re2vv.376's, a substitution nested in
+    // another function, a string in a plain function, a dashed ident and a
+    // colon are refused, the function named. Strings, url()s, nested image
+    // functions, gradients, type(), calc(), colors and resolutions pass,
+    // and so does a var() outside an image function.
     //
-    // Falsification: `visit_function` not calling `substitution_within`
-    // fails it.
+    // Falsification: `visit_function` not calling `unlisted_in_image`, or
+    // `in_image` listing every function, fails it.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn refuses_a_substitution_in_an_image_function() -> Result<(), Box<dyn std::error::Error>> {
+    fn accepts_only_what_is_listed_in_an_image_function() -> Result<(), Box<dyn std::error::Error>>
+    {
         let others = [
             "a { background-image: image(attr(data-x)) }",
             "a { --x: IMAGE-SET(VAR(--a) 1x) }",
@@ -2473,20 +2590,40 @@ mod tests {
             "a { background: cross-fade(url(a.png), image(env(x)), 50%) }",
             "a { background-image: image-set(\"a.png\" 1x, var(--a) 2x) }",
             "a { background: var(--x, image-set(var(--a) 1x)) }",
+            "a { --x: image-set(linear-gradient(red, \"https://e.com/x.png\") 1x) }",
+            "a { --x: image-set(\"a.png\" 1x, --x 2x) }",
+            "a { --x: image-set(\"a.png\" round(1x, 1x)) }",
         ];
-        for css in SUBSTITUTED_PAYLOADS.iter().chain(&others) {
+        for css in SUBSTITUTED_PAYLOADS
+            .iter()
+            .chain(UNLISTED_PAYLOADS)
+            .chain(&others)
+        {
             match pack_of(css)? {
-                Err(Error::SubstitutionInImage { .. }) => {}
-                Err(e) => return Err(format!("{css}: expected the substitution, got {e}").into()),
+                Err(Error::UnlistedInImage { .. }) => {}
+                Err(e) => return Err(format!("{css}: expected it unlisted, got {e}").into()),
                 Ok(pack) => return Err(format!("{css}: accepted as {}", pack.data()).into()),
             }
         }
-        let error = pack_of(SUBSTITUTED_PAYLOADS[0])?
+        let error = pack_of(UNLISTED_PAYLOADS[0])?
             .err()
             .ok_or("accepted")?
             .to_string();
-        assert!(error.contains("`var()` inside `image-set()`"), "{error}");
-        pack_of("a { --r: 2x; background: image-set(\"a.png\" 1x) var(--y) }")??;
+        assert!(error.contains("`if()` inside `image-set()`"), "{error}");
+        for css in [
+            "a { --r: 2x; background: image-set(\"a.png\" 1x) var(--y) }",
+            "a { background-image: image-set(\"a.png\" type(\"image/png\") 1x, \
+             linear-gradient(red, blue) 2x) }",
+            "a { background: cross-fade(url(a.png), \
+             -webkit-linear-gradient(top, rgb(0 0 0 / 50%), #fff) 50%) }",
+            "a { --x: image-set(\"a.png\" calc(1x * 2), repeating-radial-gradient(circle, \
+             color-mix(in srgb, red 50%, blue), oklch(0.5 0.1 200)) 1x) }",
+            "a { --x: -WEBKIT-IMAGE-SET(image-set(\"a.png\" 1x) 1x, \
+             conic-gradient(from 0deg, hsl(0 50% 50%), light-dark(red, blue)) 2x) }",
+            "a { --x: image(\"a.png\", rgba(0, 0, 0, clamp(0, 0.5, 1))) }",
+        ] {
+            pack_of(css)?.map_err(|e| format!("{css}: {e}"))?;
+        }
         Ok(())
     }
 
@@ -2568,16 +2705,18 @@ mod tests {
     // Each check on the compiled CSS refuses, alone, what printing can
     // join into a fetch, so neither leans on the URL pass: the text a
     // dropped comment would leave, an escaped or upper-case url(), a
-    // src(), a string in an image-set() or a cross-fade(), a var(), env()
-    // or attr() within one, an @import of anything but a stylesheet the
-    // build compiled, and a url token after a backslash and a CR or an FF,
-    // which a browser reads as an LF. Neither refuses a string that is
-    // only text, nor an allowed URL, nor an escape that a no-break space
-    // ends, which is a name character to CSS.
+    // src(), a string in an image-set() or a cross-fade(), anything within
+    // one that `unlisted_in_image` does not list (a var(), an if(), an
+    // author's --f() among them), an @import of anything but a stylesheet
+    // the build compiled, and a url token after a backslash and a CR or an
+    // FF, which a browser reads as an LF. Neither refuses a string that is
+    // only text, an allowed URL, an escape that a no-break space ends,
+    // which is a name character to CSS, nor the gradients, type(), calc()
+    // and colors an image function may hold.
     //
     // Falsification: `scanned` not preprocessing its text, or either check
-    // not refusing a substitution within an image function, or accepting
-    // an @import of any object URL made, fails it.
+    // accepting what an image function holds unlisted, or accepting an
+    // @import of any object URL made, fails it.
     #[test]
     fn each_output_check_refuses_alone() -> Result<(), Box<dyn std::error::Error>> {
         let made = output_check::Made {
@@ -2606,6 +2745,17 @@ mod tests {
             "a{--x:-webkit-cross-fade(var(--a),url(#f),50%)}",
             "a{--x:image(attr(data-x))}",
             "a{--x:image-set(\"blob:made\" calc(VAR(--r)*1x))}",
+            "a{--x:image-set(if(else:\"https://e.com/x.png\") 1x)}",
+            "a{--x:-webkit-image-set(IF(supports(color:red):\"https://e.com/x.png\") 1x)}",
+            "a{--x:image-set(--u() 1x)}",
+            "a{--x:image-set(--image-set() 1x)}",
+            "a{--x:image-set(--u(\"https://e.com/x.png\") 1x)}",
+            "a{--x:image-set(inherit(--a) 1x)}",
+            "a{--x:image-set(first-valid(\"https://e.com/x.png\") 1x)}",
+            "a{--x:image-set(random-item(--x,\"https://e.com/x.png\") 1x)}",
+            "a{--x:image-set(toggle(\"https://e.com/x.png\") 1x)}",
+            "a{--x:image-set(linear-gradient(red,\"https://e.com/x.png\") 1x)}",
+            "a{--x:image-set(\"blob:made\" 1x,--x 2x)}",
             "a{--x:x\\\u{c}url(https://e.com/x)}",
             "a{--x:x\\\rurl(https://e.com/x)}",
             "a{--x:x\\\r\nurl(https://e.com/x)}",
@@ -2629,11 +2779,30 @@ mod tests {
             "@import url(blob:sheet);a{color:red}",
             "a{--r:2x;background:image-set(\"blob:made\" 1x) var(--r)}",
             "a{--x:\\75\u{a0}rl(\"https://e.com/x\")}",
+            "a{--x:image-set(\"blob:made\" type(\"image/png\") 1x,linear-gradient(red,#fff) 2x)}",
+            "a{--x:cross-fade(url(blob:made),-webkit-radial-gradient(rgb(0 0 0/50%),oklch(.5 .1 200)) 50%)}",
+            "a{--x:image-set(image-set(\"blob:made\" 1x) calc(1x*2))}",
             "@supports (anchor-name:--x){a{anchor-name:--x;top:calc(anchor(--x bottom,0px) + 10px)}}",
         ] {
             output_check::reparsed(css, "t.css", &made)?;
             output_check::scanned(css, &made)?;
         }
+        Ok(())
+    }
+
+    // A backslash that starts no escape, at the very end of the text or
+    // before an LF, is a delim to the scan, which steps past it rather
+    // than stall.
+    //
+    // Falsification: the scan not stepping past a name it read nothing of
+    // hangs it, and nextest's timeout fails it.
+    #[test]
+    fn the_scan_steps_past_a_backslash_that_escapes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let made = output_check::Made::default();
+        output_check::scanned("a{x:y}\\", &made)?;
+        output_check::scanned("a{x:y\\\n}", &made)?;
+        assert!(output_check::scanned("a{--x:x\\\nurl(https://e.com/x)}", &made).is_err());
         Ok(())
     }
 

@@ -5,9 +5,10 @@
 //! the pass rewrote is not trusted: every URL the compiled CSS could fetch
 //! must be an object URL this build made of an entry, an allowed `data:`
 //! URI or a `#fragment` ([`allowed`]), an `@import` must be an object URL
-//! of a stylesheet this build compiled, and no `var()`, `env()` or
-//! `attr()` may be within a function that takes images, since what it
-//! yields is not checked. Two independent checks hold it to that, so a
+//! of a stylesheet this build compiled, and a function that takes images
+//! may hold only what is listed there ([`super::unlisted_in_image`]),
+//! since a browser could substitute anything else into a string it
+//! fetches, which no check has read. Two independent checks hold it to that, so a
 //! hole in one need not be a hole in the boundary, and the stylesheet is
 //! refused if either refuses:
 //! - [`reparsed`] parses the compiled CSS again with lightningcss and walks
@@ -18,8 +19,8 @@
 
 use {
     super::{
-        Error, fetches_nothing, is_substitution, is_url_function, parse_stylesheet,
-        substitution_within, takes_images,
+        Error, InImage, fetches_nothing, in_image, is_url_function, parse_stylesheet, takes_images,
+        unlisted_in_image,
     },
     lightningcss::{
         properties::custom::{Function, Token, TokenOrValue},
@@ -54,10 +55,10 @@ fn refuse(check: &'static str, value: &str) -> Error {
     }
 }
 
-/// The value an output check names when it refuses `substitution` within
-/// `function`.
-fn substituted(function: &str, substitution: &str) -> String {
-    format!("{function}(… {substitution}(…) …)")
+/// The value an output check names when it refuses `found` within
+/// `function`, a function that takes images.
+fn unlisted(function: &str, found: &str) -> String {
+    format!("{function}(… {found} …)")
 }
 
 const REPARSED: &str = "re-parse of the compiled CSS";
@@ -69,9 +70,9 @@ const SCANNED: &str = "scan of the compiled CSS's text";
 /// tokens a function named `url` or `src` in any case, which must hold one
 /// string, a string an `image()`, `image-set()` or `cross-fade()` holds, a
 /// url token and a bad url token. An `@import` must be of a stylesheet the
-/// build compiled. A `var()`, `env()` or `attr()` anywhere within an
-/// `image()`, `image-set()` or `cross-fade()` is refused, and so is a
-/// comment kept among tokens, since the printer would drop it.
+/// build compiled. Anything within an `image()`, `image-set()` or
+/// `cross-fade()` that [`unlisted_in_image`] does not list is refused, and
+/// so is a comment kept among tokens, since the printer would drop it.
 pub(super) fn reparsed(css: &str, filename: &str, made: &Made) -> Result<(), Error> {
     let mut sheet =
         parse_stylesheet(css, filename, None).map_err(|e| Error::CantParse(e.to_string()))?;
@@ -127,11 +128,8 @@ impl<'i> Visitor<'i> for Verifier<'_> {
             };
         }
         if takes_images(&function.name) {
-            if let Some(substitution) = substitution_within(&function.arguments) {
-                return Err(refuse(
-                    REPARSED,
-                    &substituted(&function.name, &substitution),
-                ));
+            if let Some(found) = unlisted_in_image(&function.arguments, true) {
+                return Err(refuse(REPARSED, &unlisted(&function.name, &found)));
             }
             for token in &function.arguments.0 {
                 if let TokenOrValue::Token(Token::String(url)) = token {
@@ -169,15 +167,22 @@ impl<'i> Visitor<'i> for Verifier<'_> {
     }
 }
 
-/// What a function the scan meets does with what it holds.
+/// What a function or bracket the scan meets does with what it holds.
+/// Within an image function only [`Holder::Image`], [`Holder::Type`] and
+/// [`Holder::Plain`] are pushed, so the last one says whether the scan is
+/// within one.
 #[derive(Clone, Copy, PartialEq)]
 enum Holder {
-    /// A bracket or a function that fetches nothing it holds.
+    /// A bracket or a function outside any image function.
     Other,
     /// `image()`, `image-set()` or `cross-fade()` ([`takes_images`]): each
-    /// string directly in it must be allowed, and no substitution may be
-    /// anywhere within it.
-    Strings,
+    /// string directly in it must be allowed.
+    Image,
+    /// `type()` within an image function: a string in it is a media type.
+    Type,
+    /// A function [`in_image`] lists as plain, or a parenthesis, within an
+    /// image function: no string may be in it.
+    Plain,
 }
 
 /// Reads `css`, a stylesheet's compiled CSS, as text and refuses a URL in
@@ -188,8 +193,10 @@ enum Holder {
 /// matched in any case. A URL is the argument of a function named `url` or
 /// `src` (an unquoted one or one string, anything else refused), and a
 /// string directly within an `image()`, `image-set()` or `cross-fade()`,
-/// prefixed or not; a `var()`, `env()` or `attr()` anywhere within one of
-/// those is refused. An `@import`'s string or `url()` must be of a
+/// prefixed or not. Within one of those, as [`unlisted_in_image`] says, a
+/// function [`in_image`] does not list, a dashed ident, a string in a
+/// plain function or a parenthesis, a `[`, a `{`, a `:`, a `;` and an `@`
+/// are refused. An `@import`'s string or `url()` must be of a
 /// stylesheet the build compiled, and anything else after it is refused. A
 /// string elsewhere is text, as `content` holds, and is skipped.
 pub(super) fn scanned(css: &str, made: &Made) -> Result<(), Error> {
@@ -211,15 +218,37 @@ pub(super) fn scanned(css: &str, made: &Made) -> Result<(), Error> {
     let mut holders = Vec::new();
     let mut i = 0;
     while let Some(&c) = text.get(i) {
+        let within_image = matches!(
+            holders.last(),
+            Some(Holder::Image | Holder::Type | Holder::Plain)
+        );
         match c {
             '"' | '\'' => {
                 let (string, next) = read_string(&text, i);
-                if holders.last() == Some(&Holder::Strings) {
-                    check(&string)?;
+                match holders.last() {
+                    Some(Holder::Image) => check(&string)?,
+                    Some(Holder::Plain) => {
+                        return Err(refuse(SCANNED, &unlisted("an image function", &string)));
+                    }
+                    _ => {}
                 }
                 i = next;
             }
-            '(' | '[' | '{' => {
+            '[' | '{' | ':' | ';' | '@' if within_image => {
+                return Err(refuse(
+                    SCANNED,
+                    &unlisted("an image function", &c.to_string()),
+                ));
+            }
+            '(' => {
+                holders.push(if within_image {
+                    Holder::Plain
+                } else {
+                    Holder::Other
+                });
+                i += 1;
+            }
+            '[' | '{' => {
                 holders.push(Holder::Other);
                 i += 1;
             }
@@ -248,26 +277,42 @@ pub(super) fn scanned(css: &str, made: &Made) -> Result<(), Error> {
                     i = next;
                 }
             }
-            // A backslash before an LF starts no name, a delim to CSS.
-            '\\' if text.get(i + 1) == Some(&'\n') => i += 1,
             c if is_name_char(c) || c == '\\' => {
                 let (name, next) = read_name(&text, i);
+                // A backslash that starts no escape, before an LF or at the
+                // end, starts no name either: a delim to CSS.
+                if next == i {
+                    i += 1;
+                    continue;
+                }
                 i = next;
                 if text.get(i) != Some(&'(') {
+                    if within_image && name.starts_with("--") {
+                        return Err(refuse(SCANNED, &unlisted("an image function", &name)));
+                    }
                     continue;
                 }
                 i += 1;
+                let kind = within_image.then(|| in_image(&name));
                 if is_url_function(&name) {
                     let (url, next) = read_url_argument(&text, i)
                         .ok_or_else(|| Error::BadUrlFunction(name.clone()))?;
                     check(&url)?;
                     i = next;
-                } else if is_substitution(&name) && holders.contains(&Holder::Strings) {
-                    return Err(refuse(SCANNED, &substituted("an image function", &name)));
                 } else if takes_images(&name) {
-                    holders.push(Holder::Strings);
+                    holders.push(Holder::Image);
                 } else {
-                    holders.push(Holder::Other);
+                    holders.push(match kind {
+                        None => Holder::Other,
+                        Some(InImage::Strings) => Holder::Type,
+                        Some(InImage::Plain) => Holder::Plain,
+                        Some(InImage::Url | InImage::Unlisted) => {
+                            return Err(refuse(
+                                SCANNED,
+                                &unlisted("an image function", &format!("{name}()")),
+                            ));
+                        }
+                    });
                 }
             }
             _ => i += 1,
