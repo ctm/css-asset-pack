@@ -95,7 +95,8 @@ pub enum Error {
 
     #[error(
         "`url({0})` names no entry in the pack; a url() may name only an \
-         entry of the pack, a `data:` URI or a `#fragment`"
+         entry of the pack, a `#fragment`, or a `data:` URI of an image or \
+         font type with no fragment"
     )]
     UnresolvedUrl(String),
 
@@ -1002,14 +1003,44 @@ impl<R: Read + Seek> Builder<R> {
     }
 }
 
-/// Whether a `url()` of `url` fetches nothing, so needs no entry: a `data:`
-/// URI, whose bytes are in the CSS already, or a `#fragment`, which names an
-/// element of the document, as an SVG filter or mask does.
+/// The media types a `data:` URI may carry (`fetches_nothing`): raster
+/// images and fonts, none of which can fetch anything or hold a document.
+/// An SVG can, as a resource document a `filter` or `mask` names, so
+/// `image/svg+xml` is not here; nor are the legacy `application/font-*`
+/// and `application/x-font-*` spellings of the font types.
+pub const DATA_MEDIA_TYPES: [&str; 9] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "font/woff2",
+    "font/woff",
+    "font/ttf",
+    "font/otf",
+];
+
+/// Whether a URL of `url` fetches nothing, so needs no entry: a `#fragment`,
+/// which names an element of the document, or a `data:` URI of a media type
+/// in [`DATA_MEDIA_TYPES`], whose bytes are in the CSS already, and with no
+/// `#`, so no fragment of it is named. Any other `data:` URI is refused, as
+/// a URL that names no entry is.
 fn fetches_nothing(url: &str) -> bool {
-    url.starts_with('#')
-        || url
-            .get(..5)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+    if url.starts_with('#') {
+        return true;
+    }
+    let Some(rest) = url
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        .and_then(|_| url.get(5..))
+    else {
+        return false;
+    };
+    let media_type = rest.split([';', ',']).next().unwrap_or_default().trim();
+    !url.contains('#')
+        && DATA_MEDIA_TYPES
+            .iter()
+            .any(|allowed| media_type.eq_ignore_ascii_case(allowed))
 }
 
 /// The object URL of the entry `url` names, `unresolved(url)` when it names
@@ -1062,7 +1093,35 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
     // A function lightningcss keeps unparsed, as in a custom property, is
     // a name and its arguments, so the string an `image()` or `image-set()`
     // fetches is no `Url` to it; each such string is resolved here.
+    //
+    // lightningcss makes a `Url` of a kept function only when its name is
+    // `url` in lowercase, but a browser matches a function's name in any
+    // case, so a `URL("…")`, a `Url('…')` or a `u\52L("…")` is a function
+    // with a string to it, as is a `src("…")` (CSS Values 4). Such a
+    // function must hold one string, which is resolved; one that holds
+    // anything else is refused.
     fn visit_function(&mut self, function: &mut Function<'i>) -> Result<(), Self::Error> {
+        if is_url_function(&function.name) {
+            let mut arguments = function
+                .arguments
+                .0
+                .iter_mut()
+                .filter(|token| !token.is_whitespace());
+            match (arguments.next(), arguments.next()) {
+                (Some(TokenOrValue::Token(Token::String(url))), None) => {
+                    if !fetches_nothing(url) && !self.made(url) {
+                        *url = resolved(self, url, Error::UnresolvedUrl)?.into();
+                    }
+                }
+                _ => {
+                    return Err(Error::UnresolvedUrl(format!(
+                        "{}(…), whose argument is not one string",
+                        function.name.as_ref()
+                    )));
+                }
+            }
+            return Ok(());
+        }
         if is_image_function(&function.name) {
             for token in &mut function.arguments.0 {
                 if let TokenOrValue::Token(Token::String(url)) = token
@@ -1092,6 +1151,12 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
         }
         rule.visit_children(self)
     }
+}
+
+/// Whether a function named `name` is a URL, whatever its case: `url()`,
+/// as lightningcss leaves it when not in lowercase, or `src()`.
+fn is_url_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src")
 }
 
 /// Whether a function named `name` fetches a string argument as a URL:
@@ -1149,10 +1214,11 @@ impl AssetPack {
     ///
     /// The compiler is the security boundary of a pack (C16 of mb2's
     /// `doc/ui-skinning-plan-2233.md`): what it refuses no pack can load.
-    /// - A `url()` must name an entry of the zip, or be a `data:` URI or a
-    ///   `#fragment`, which fetch nothing; any other is refused, an
-    ///   `http:`, `https:`, `blob:` or root-relative one included
-    ///   ([`Error::UnresolvedUrl`]).
+    /// - A `url()`, in any case, and a `src()` must name an entry of the
+    ///   zip, or be a `#fragment` or a `data:` URI of a type in
+    ///   [`DATA_MEDIA_TYPES`] with no `#`, which fetch nothing; any other is
+    ///   refused, an `http:`, `https:`, `blob:` or root-relative one
+    ///   included ([`Error::UnresolvedUrl`]).
     /// - An `@import` must name an entry of the zip; a `data:` one is
     ///   refused too, since its CSS would escape the compiler
     ///   ([`Error::UnresolvedImport`]).
@@ -1185,7 +1251,7 @@ impl AssetPack {
 
     /// A bare stylesheet, `css`, compiled as [`AssetPack::new`] compiles a
     /// pack's, in a pack of no other entries: so a `url()` must be a `data:`
-    /// URI or a `#fragment`, and no `@import` is accepted. `css` may be at
+    /// URI of a listed type or a `#fragment`, and no `@import` is accepted. `css` may be at
     /// most [`MAX_ENTRY_BYTES`]. `filename` names it in an error.
     pub fn from_css(css: &str, filename: &str) -> Result<Self, Error> {
         if u64::try_from(css.len()).unwrap_or(u64::MAX) > MAX_ENTRY_BYTES {
@@ -1950,11 +2016,16 @@ mod tests {
     // names an entry but not exactly, wherever in the CSS it is — a custom
     // property, a value lightningcss leaves unparsed, an `image-set()` or
     // `image()` string, parsed or not, a `@font-face` source, a nested rule,
-    // a `@property` rule's initial value, nested or repeated.
+    // a `@property` rule's initial value, nested or repeated, and a `url()`
+    // spelled in any case, escaped or not, or a `src()`, which lightningcss
+    // keeps as a function wherever it keeps tokens: a custom property, an
+    // unknown property, a value beside a `var()`, an `image-set()`, a
+    // `@property` rule of syntax `*`, a `@function` and an unknown at-rule.
     //
     // Falsification: `visit_url` leaving a URL it cannot resolve as it was,
-    // as it did before C16, or dropping `visit_image`, `visit_function` or
-    // `visit_component`, fails it.
+    // as it did before C16, dropping `visit_image`, `visit_function` or
+    // `visit_component`, or `is_url_function` matching `url` in lowercase
+    // alone, fails it.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn refuses_a_url_that_names_no_entry() -> Result<(), Box<dyn std::error::Error>> {
@@ -1989,6 +2060,20 @@ mod tests {
                      syntax: \"<image>+\"; inherits: false; \
                      initial-value: url(a.png) url({value}) }} }} }}"
                 ),
+                format!("a {{ --x: URL(\"{value}\"); background: var(--x) }}"),
+                format!("a {{ --x: Url('{value}') }}"),
+                format!("a {{ --x: u\\52L(\"{value}\") }}"),
+                format!("a {{ background: URL(\"{value}\") var(--y) }}"),
+                format!("a {{ foo-unknown: URL(\"{value}\") }}"),
+                format!("a {{ --x: image-set(URL(\"{value}\") 1x) }}"),
+                format!(
+                    "@property --p {{ syntax: \"*\"; inherits: false; \
+                     initial-value: URL(\"{value}\") }}"
+                ),
+                format!("@function --f() {{ result: URL(\"{value}\"); }}"),
+                format!("@foo {{ a {{ --x: URL(\"{value}\") }} }}"),
+                format!("a {{ background-image: src(\"{value}\") }}"),
+                format!("a {{ --x: SRC(\"{value}\") }}"),
             ] {
                 match pack_of(&css)? {
                     Err(Error::UnresolvedUrl(named)) if named == value => {}
@@ -2005,6 +2090,68 @@ mod tests {
             error.contains("`url(https://example.com/x.png)`"),
             "{error}"
         );
+        Ok(())
+    }
+
+    // A `url()` function that holds anything but one string is refused,
+    // since nothing it names could be resolved.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_a_url_function_of_another_shape() -> Result<(), Box<dyn std::error::Error>> {
+        for css in [
+            "a { --x: URL(\"a.png\" \"a.png\") }",
+            "a { --x: SRC() }",
+            "a { --x: src(var(--y)) }",
+        ] {
+            match pack_of(css)? {
+                Err(Error::UnresolvedUrl(named))
+                    if named.ends_with("(…), whose argument is not one string") => {}
+                Err(e) => return Err(format!("{css}: expected the shape refused, got {e}").into()),
+                Ok(pack) => return Err(format!("{css}: accepted as {}", pack.data()).into()),
+            }
+        }
+        Ok(())
+    }
+
+    // A `data:` URI passes only with a raster image or font media type and
+    // no fragment: an SVG, which a `filter` can open as a document, a
+    // stylesheet, HTML, no type at all and any `#` are refused, in a
+    // `url()` and in a kept `URL()` alike, and each allowed type passes.
+    //
+    // Falsification: `fetches_nothing` accepting every `data:` URI, as it
+    // did in fe9ea2b, fails it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn accepts_only_data_uris_of_listed_types() -> Result<(), Box<dyn std::error::Error>> {
+        for value in [
+            "data:image/svg+xml,%3Csvg%3E",
+            "data:image/svg+xml;base64,PHN2Zz4=",
+            "data:text/css,a{}",
+            "data:text/html,x",
+            "data:,x",
+            "data:;base64,AAAA",
+            "data:image/png;base64,AAAA#f",
+            "data:application/font-woff;base64,AAAA",
+        ] {
+            for css in [
+                format!("a {{ background: url(\"{value}\") }}"),
+                format!("a {{ --x: URL(\"{value}\") }}"),
+            ] {
+                match pack_of(&css)? {
+                    Err(Error::UnresolvedUrl(named)) if named == value => {}
+                    Err(e) => return Err(format!("{css}: expected {value} named, got {e}").into()),
+                    Ok(pack) => return Err(format!("{css}: accepted as {}", pack.data()).into()),
+                }
+            }
+        }
+        for media_type in DATA_MEDIA_TYPES {
+            let css = format!(
+                "a {{ background: url(\"data:{}; base64,AAAA\") }}",
+                media_type.to_ascii_uppercase()
+            );
+            pack_of(&css)??;
+            pack_of(&format!("a {{ --x: Url(\"data:{media_type},x\") }}"))??;
+        }
         Ok(())
     }
 
