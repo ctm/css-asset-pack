@@ -154,6 +154,7 @@ fn syntax_error(error: LightningCssError<ParserError>, filename: &str) -> CssSyn
 /// listed like any other name. Keep this sorted.
 pub const KNOWN_UNLISTED_PROPERTIES: &[&str] = &[
     "-ms-overflow-style",
+    "anchor-name",
     "border-collapse",
     "content",
     "float",
@@ -332,6 +333,39 @@ fn contains_var_or_env(tokens: &TokenList) -> bool {
     })
 }
 
+/// The inset properties, the only ones an `anchor()` value is valid on. Keep
+/// this sorted.
+const INSET_PROPERTIES: [&str; 11] = [
+    "bottom",
+    "inset",
+    "inset-block",
+    "inset-block-end",
+    "inset-block-start",
+    "inset-inline",
+    "inset-inline-end",
+    "inset-inline-start",
+    "left",
+    "right",
+    "top",
+];
+
+/// Whether `tokens` are the value of inset property `name` and call `anchor()`
+/// anywhere within, which this lightningcss cannot parse however well formed
+/// the value is. A call nested in another function's arguments, e.g. a
+/// `calc()`, counts.
+fn is_inset_with_anchor(name: &str, tokens: &TokenList) -> bool {
+    INSET_PROPERTIES.contains(&name) && contains_anchor(tokens)
+}
+
+fn contains_anchor(tokens: &TokenList) -> bool {
+    tokens.0.iter().any(|token| match token {
+        TokenOrValue::Function(function) => {
+            function.name.eq_ignore_ascii_case("anchor") || contains_anchor(&function.arguments)
+        }
+        _ => false,
+    })
+}
+
 /// The one identifier `tokens` amount to, ignoring surrounding whitespace.
 fn lone_ident<'a>(tokens: &'a TokenList) -> Option<&'a str> {
     let mut idents = tokens.0.iter().filter(|token| !token.is_whitespace());
@@ -444,6 +478,7 @@ impl DeclarationCheck<'_> {
                 if contains_var_or_env(&unparsed.value)
                     || is_css_wide_keyword(&unparsed.value)
                     || is_shadow_none(name, &unparsed.value)
+                    || is_inset_with_anchor(name, &unparsed.value)
                 {
                     return Ok(());
                 }
@@ -602,10 +637,11 @@ impl<'i> Visitor<'i> for DeclarationCheck<'_> {
 /// `color: ;`) and an unknown property name (`colr: red`). A declaration
 /// carries no location, so it is reported at its enclosing rule's.
 ///
-/// Values referencing `var()`/`env()`, a lone CSS-wide keyword, and `none` on
-/// `text-shadow`/`box-shadow` are valid CSS lightningcss nonetheless leaves
-/// unparsed, so they are exempt; the real properties it does not know are
-/// listed in [`KNOWN_UNLISTED_PROPERTIES`].
+/// Values referencing `var()`/`env()`, a lone CSS-wide keyword, `none` on
+/// `text-shadow`/`box-shadow`, and an inset property's value calling
+/// `anchor()` are valid CSS lightningcss nonetheless leaves unparsed, so they
+/// are exempt; the real properties it does not know are listed in
+/// [`KNOWN_UNLISTED_PROPERTIES`].
 ///
 /// The blocks of `@counter-style`, `@page` and `@viewport` hold descriptors
 /// rather than properties, and lightningcss parses none of them, so an unknown
@@ -1074,12 +1110,12 @@ mod tests {
     // What the declaration check does and does not report, declaration by
     // declaration: `None` expects the CSS to pass, `Some` the exact message.
     // A value lightningcss cannot parse is a typo unless a `var()`/`env()`
-    // reference, a CSS-wide keyword, or a shadow `none` explains it, and an
-    // unknown property name is a typo unless KNOWN_UNLISTED_PROPERTIES lists
-    // it — `touch-action` is listed, while `text-wrap` is real CSS this
-    // lightningcss lacks, and is reported until someone adds it there. An
-    // unterminated block is closed at end of input, and a stray `;` is no
-    // declaration at all.
+    // reference, a CSS-wide keyword, a shadow `none`, or an inset property's
+    // `anchor()` explains it, and an unknown property name is a typo unless
+    // KNOWN_UNLISTED_PROPERTIES lists it — `touch-action` and `anchor-name` are
+    // listed, while `text-wrap` is real CSS this lightningcss lacks, and is
+    // reported until someone adds it there. An unterminated block is closed at
+    // end of input, and a stray `;` is no declaration at all.
     #[test]
     fn reports_declaration_typos() -> Result<(), Box<dyn std::error::Error>> {
         for (css, expected) in [
@@ -1118,6 +1154,17 @@ mod tests {
             ("a { color: rgb(0 0 0 / var(--alpha)) }", None),
             ("a { container-type: inline-size }", None),
             ("a { touch-action: none }", None),
+            ("a { anchor-name: --x }", None),
+            ("a { top: calc(anchor(--x bottom, 0px) + 10px) }", None),
+            (
+                "a { width: anchor(--x bottom) }",
+                Some("unparseable value for `width`: `anchor(--x bottom)`".to_string()),
+            ),
+            (
+                "@supports (anchor-name: --x) { a { anchor-name: --x } }",
+                None,
+            ),
+            ("@supports not (anchor-name: --x) { a { top: 0 } }", None),
             ("a { color: red; ; }", None),
             ("a { background: url( }", None),
             ("a { color: red", None),
@@ -1480,6 +1527,17 @@ mod tests {
         assert!(is_shadow_none("text-shadow", &tokens("none")?));
         assert!(!is_shadow_none("color", &tokens("none")?));
         assert!(!is_shadow_none("box-shadow", &tokens("none none")?));
+
+        assert!(is_inset_with_anchor("top", &tokens("anchor(--x bottom)")?));
+        assert!(is_inset_with_anchor(
+            "top",
+            &tokens("calc(anchor(--x bottom, 0px) + 1px)")?
+        ));
+        assert!(!is_inset_with_anchor(
+            "width",
+            &tokens("anchor(--x bottom)")?
+        ));
+        assert!(!is_inset_with_anchor("top", &tokens("calc(1px + 2px)")?));
         Ok(())
     }
 
