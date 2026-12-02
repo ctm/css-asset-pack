@@ -30,7 +30,7 @@ use {
         visitor::{Visit, VisitTypes, Visitor},
     },
     std::{
-        collections::{HashMap, HashSet},
+        collections::HashMap,
         io::{self, Read, Seek, SeekFrom},
         string::FromUtf8Error,
         sync::{Arc, RwLock},
@@ -103,10 +103,27 @@ pub enum Error {
     UnresolvedUrl(String),
 
     #[error(
-        "`@import {0}` names no entry in the pack; an @import may name only \
-         an entry of the pack"
+        "`@import {0}` names no stylesheet in the pack; an @import may name \
+         only an entry of the pack whose name ends in .css, .scss or .sass, \
+         in any case, which the compiler compiles"
     )]
     UnresolvedImport(String),
+
+    #[error(
+        "`{0}` is not a stylesheet: a pack's stylesheet is an entry whose \
+         name ends in .css, .scss or .sass, in any case"
+    )]
+    NotAStylesheet(String),
+
+    #[error(
+        "`{substitution}()` inside `{function}()`; a browser substitutes it \
+         before it reads the `{function}()`, so a string it yields could be \
+         fetched as a URL that names no entry of the pack"
+    )]
+    SubstitutionInImage {
+        function: String,
+        substitution: String,
+    },
 
     #[error(
         "`{0}(…)` holds something other than one string, so it names no \
@@ -923,12 +940,12 @@ impl<R: Read + Seek> Builder<R> {
         use Error::*;
 
         let bytes = self.entry(filename)?;
-        let is_sass = filename.ends_with(".scss") || filename.ends_with(".sass");
+        let is_sass = is_sass(filename);
         #[cfg(not(feature = "sasso"))]
         if is_sass {
             return Err(NeedsSasso(filename.to_string()));
         }
-        let needs_css_processing = is_sass || filename.ends_with(".css");
+        let needs_css_processing = is_sass || is_css(filename);
 
         if needs_css_processing {
             let css_source = String::from_utf8(bytes).map_err(NotUtf8)?;
@@ -979,15 +996,19 @@ impl<R: Read + Seek> Builder<R> {
         Ok(css)
     }
 
-    /// The object URLs this build has made so far.
-    fn made_urls(&self) -> HashSet<String> {
-        self.object_urls
-            .values()
-            .filter_map(|v| match v {
-                ObjUrlHolder::Computed(object_url) => Some(object_url.clone()),
-                ObjUrlHolder::Computing => None,
-            })
-            .collect()
+    /// The object URLs this build has made so far, and which of them are
+    /// of stylesheets, which it compiled.
+    fn made_urls(&self) -> output_check::Made {
+        let mut made = output_check::Made::default();
+        for (name, v) in &self.object_urls {
+            if let ObjUrlHolder::Computed(object_url) = v {
+                if is_stylesheet(name) {
+                    made.stylesheets.insert(object_url.clone());
+                }
+                made.urls.insert(object_url.clone());
+            }
+        }
+        made
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1019,6 +1040,15 @@ impl<R: Read + Seek> Builder<R> {
         self.object_urls
             .values()
             .any(|v| matches!(v, ObjUrlHolder::Computed(object_url) if object_url == url))
+    }
+
+    /// Whether `url` is an object URL this build made of a stylesheet, so
+    /// compiled.
+    fn made_stylesheet(&self, url: &str) -> bool {
+        self.object_urls.iter().any(|(name, v)| {
+            is_stylesheet(name)
+                && matches!(v, ObjUrlHolder::Computed(object_url) if object_url == url)
+        })
     }
 
     /// Resolves the URLs of a `@property` rule's initial value, which
@@ -1156,6 +1186,13 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
     // with a string to it, as is a `src("…")` (CSS Values 4). Such a
     // function must hold one string, which is resolved; one that holds
     // anything else is refused.
+    //
+    // A browser substitutes a `var()`, `env()` or `attr()` before it reads
+    // the value around it, so one within an `image()`, `image-set()` or
+    // `cross-fade()` could yield a string that is fetched, from a custom
+    // property, a fallback or a `@property` initial value, none of which
+    // is resolved. Such a substitution is refused wherever within those
+    // functions it is.
     fn visit_function(&mut self, function: &mut Function<'i>) -> Result<(), Self::Error> {
         if is_url_function(&function.name) {
             let mut arguments = function
@@ -1175,6 +1212,14 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
             }
             return Ok(());
         }
+        if takes_images(&function.name)
+            && let Some(substitution) = substitution_within(&function.arguments)
+        {
+            return Err(Error::SubstitutionInImage {
+                function: function.name.to_string(),
+                substitution,
+            });
+        }
         if is_image_function(&function.name) {
             for token in &mut function.arguments.0 {
                 if let TokenOrValue::Token(Token::String(url)) = token
@@ -1190,9 +1235,14 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
 
     // Need visit_rule because the url in an @import isn't visited by visit_url,
     // nor is a `@property` rule's initial value, which a `var()` can fetch.
+    // An @import must name a stylesheet, which the compiler compiles: any
+    // other entry's object URL would hold CSS no check has read.
     fn visit_rule(&mut self, rule: &mut CssRule<'i>) -> Result<(), Self::Error> {
         match rule {
-            CssRule::Import(import) if !self.made(&import.url) => {
+            CssRule::Import(import) if !self.made_stylesheet(&import.url) => {
+                if !is_stylesheet(&import.url) {
+                    return Err(Error::UnresolvedImport(import.url.to_string()));
+                }
                 import.url = resolved(self, &import.url, Error::UnresolvedImport)?.into();
             }
             CssRule::Property(property) => {
@@ -1215,12 +1265,80 @@ fn is_url_function(name: &str) -> bool {
 /// Whether a function named `name` fetches a string argument as a URL:
 /// `image()` and `image-set()`, prefixed or not.
 fn is_image_function(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let name = name
-        .strip_prefix('-')
+    matches!(
+        strip_vendor(&name.to_ascii_lowercase()),
+        "image" | "image-set"
+    )
+}
+
+/// Whether a function named `name` takes images: `image()`, `image-set()`
+/// and `cross-fade()`, prefixed or not. A string directly within one may
+/// be fetched, and so may one a `var()`, `env()` or `attr()` within it
+/// yields ([`substitution_within`]).
+fn takes_images(name: &str) -> bool {
+    is_image_function(name) || strip_vendor(&name.to_ascii_lowercase()) == "cross-fade"
+}
+
+/// `name` without a vendor prefix such as `-webkit-`.
+fn strip_vendor(name: &str) -> &str {
+    name.strip_prefix('-')
         .and_then(|prefixed| prefixed.split_once('-').map(|(_, name)| name))
-        .unwrap_or(&name);
-    matches!(name, "image" | "image-set")
+        .unwrap_or(name)
+}
+
+/// Whether a function named `name` is a substitution, whatever its case:
+/// `var()`, `env()` or `attr()`, which a browser replaces with tokens
+/// before it reads the value around it.
+fn is_substitution(name: &str) -> bool {
+    ["var", "env", "attr"]
+        .iter()
+        .any(|substitution| name.eq_ignore_ascii_case(substitution))
+}
+
+/// The name of the first substitution ([`is_substitution`]) anywhere
+/// within `tokens`, nested in a function's arguments or a color's
+/// components included.
+fn substitution_within(tokens: &TokenList) -> Option<String> {
+    tokens.0.iter().find_map(|token| match token {
+        TokenOrValue::Var(_) => Some("var".to_string()),
+        TokenOrValue::Env(_) => Some("env".to_string()),
+        TokenOrValue::Function(function) if is_substitution(&function.name) => {
+            Some(function.name.to_string())
+        }
+        TokenOrValue::Function(function) => substitution_within(&function.arguments),
+        TokenOrValue::UnresolvedColor(color) => match color {
+            UnresolvedColor::RGB { alpha, .. } | UnresolvedColor::HSL { alpha, .. } => {
+                substitution_within(alpha)
+            }
+            UnresolvedColor::LightDark { light, dark } => {
+                substitution_within(light).or_else(|| substitution_within(dark))
+            }
+        },
+        _ => None,
+    })
+}
+
+/// Whether an entry named `name` is a stylesheet, which the compiler
+/// compiles: its name ends in `.css`, `.scss` or `.sass`, in any case. Only
+/// such an entry may be imported or be the pack's stylesheet.
+fn is_stylesheet(name: &str) -> bool {
+    is_css(name) || is_sass(name)
+}
+
+fn is_css(name: &str) -> bool {
+    has_suffix(name, ".css")
+}
+
+fn is_sass(name: &str) -> bool {
+    has_suffix(name, ".scss") || has_suffix(name, ".sass")
+}
+
+/// Whether `name` ends in `suffix`, in any ASCII case.
+fn has_suffix(name: &str, suffix: &str) -> bool {
+    name.len() >= suffix.len()
+        && name
+            .get(name.len() - suffix.len()..)
+            .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
 }
 
 /*
@@ -1272,15 +1390,22 @@ impl AssetPack {
     ///   [`DATA_MEDIA_TYPES`] with no `#`, which fetch nothing; any other is
     ///   refused, an `http:`, `https:`, `blob:` or root-relative one
     ///   included ([`Error::UnresolvedUrl`]).
-    /// - An `@import` must name an entry of the zip; a `data:` one is
-    ///   refused too, since its CSS would escape the compiler
-    ///   ([`Error::UnresolvedImport`]).
+    /// - `top_level` and each `@import` must name a stylesheet entry of the
+    ///   zip, one whose name ends in `.css`, `.scss` or `.sass` in any case,
+    ///   and each is compiled ([`Error::NotAStylesheet`],
+    ///   [`Error::UnresolvedImport`]); a `data:` @import is refused too,
+    ///   since its CSS would escape the compiler.
+    /// - A `var()`, `env()` or `attr()` within an `image()`, `image-set()` or
+    ///   `cross-fade()`, prefixed or not, is refused
+    ///   ([`Error::SubstitutionInImage`]), since what it yields is fetched.
     /// - A comment inside a value lightningcss keeps as written is refused
     ///   ([`Error::CommentInValue`]), since the minified output drops it.
     /// - Each stylesheet's compiled CSS is checked twice more, by a re-parse
     ///   and by a scan of its text, and refused if anything in it could
     ///   fetch a URL that is not an object URL of an entry, an allowed
-    ///   `data:` URI or a `#fragment` ([`Error::UnsafeOutput`]).
+    ///   `data:` URI or a `#fragment`, if an `@import` in it is not of a
+    ///   stylesheet compiled, or if a `var()`, `env()` or `attr()` is within
+    ///   a function that takes images ([`Error::UnsafeOutput`]).
     /// - An entry is named exactly, from the root of the zip, whichever
     ///   stylesheet names it: no query, no fragment, no `./` or `../`.
     /// - The zip may be at most [`MAX_PACK_BYTES`] ([`Error::PackTooLarge`]),
@@ -1291,6 +1416,9 @@ impl AssetPack {
     pub fn new<R: Read + Seek>(mut reader: R, top_level: &str) -> Result<Self, Error> {
         use Error::*;
 
+        if !is_stylesheet(top_level) {
+            return Err(NotAStylesheet(top_level.to_string()));
+        }
         let size = reader.seek(SeekFrom::End(0)).map_err(CantRead)?;
         if size > MAX_PACK_BYTES {
             return Err(PackTooLarge {
@@ -1310,8 +1438,9 @@ impl AssetPack {
 
     /// A bare stylesheet, `css`, compiled as [`AssetPack::new`] compiles a
     /// pack's, in a pack of no other entries: so a `url()` must be a `data:`
-    /// URI of a listed type or a `#fragment`, and no `@import` is accepted. `css` may be at
-    /// most [`MAX_ENTRY_BYTES`]. `filename` names it in an error.
+    /// URI of a listed type or a `#fragment`, and no `@import` is accepted.
+    /// `css` may be at most [`MAX_ENTRY_BYTES`]. `filename` names it in an
+    /// error.
     pub fn from_css(css: &str, filename: &str) -> Result<Self, Error> {
         if u64::try_from(css.len()).unwrap_or(u64::MAX) > MAX_ENTRY_BYTES {
             return Err(Error::EntryTooLarge {
@@ -2252,18 +2381,20 @@ mod tests {
         Ok(())
     }
 
-    // Every payload both Judges of mb2's re2vv.371 found the compiler
+    // Every payload the Judges of mb2's re2vv.371 found the compiler
     // accepting, each with an external URL, is refused through the public
-    // API: a url() in another case or escaped, a src(), and a comment that
+    // API: a url() in another case or escaped, a src(), a comment that
     // splits a function's name, which the minified output used to join
-    // into a `url(`.
+    // into a `url(`, a backslash before a CR or an FF, and a string a
+    // `var()` or `env()` brings into an `image-set()` or a `cross-fade()`
+    // (`SUBSTITUTED_PAYLOADS`).
     //
     // Falsification: none of the three checks alone keeps this green when
     // the other two are off (re2vv.371-coder.md, "Redesign").
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn refuses_every_judged_payload() -> Result<(), Box<dyn std::error::Error>> {
-        for css in JUDGED_PAYLOADS {
+        for css in JUDGED_PAYLOADS.iter().chain(SUBSTITUTED_PAYLOADS) {
             if let Ok(pack) = pack_of(css)? {
                 return Err(format!("{css}: accepted as {}", pack.data()).into());
             }
@@ -2303,16 +2434,156 @@ mod tests {
         "@foo { a { --x: ur/**/l(\"https://e.com/x\") } }",
         "@property --p { syntax: \"*\"; inherits: false; initial-value: ur/**/l(\"https://e.com/x\") }",
         "@font-face { font-family: x; src: ur/**/l(\"https://e.com/x\") }",
+        "a { --x: x\\\u{c}url(https://e.com/x) }",
+        "a { --x: x\\\rurl(https://e.com/x) }",
     ];
+
+    // The third Judge's payloads of mb2's re2vv.371, each a string that a
+    // `var()` or `env()`, by a custom property, a fallback or a `@property`
+    // initial value, brings into an `image-set()` or a `cross-fade()`, which
+    // a browser fetches.
+    #[cfg(not(target_arch = "wasm32"))]
+    const SUBSTITUTED_PAYLOADS: &[&str] = &[
+        "a{background-image:image-set(var(--zz, \"https://e.com/x.png\") 1x)}",
+        "a{background-image:image-set(env(zz, \"https://e.com/x.png\") 1x)}",
+        "a{--a:\"https://e.com/x.png\";background-image:image-set(var(--a) 1x)}",
+        "a{--a:'https://e.com/x.png';background-image:-webkit-image-set(var(--a) 1x)}",
+        "a{--a:\"https://e.com/x.png\";--b:image-set(var(--a) 1x);background-image:var(--b)}",
+        "a{--a:\"https://e.com/x.png\";background-image:-webkit-cross-fade(var(--a), url(#f), 50%)}",
+        "@property --a{syntax:\"<string>\";inherits:true;initial-value:\"https://e.com/x.png\"}\
+         a{background-image:image-set(var(--a) 1x)}",
+    ];
+
+    // A `var()`, `env()` or `attr()` anywhere within an `image()`, an
+    // `image-set()` or a `cross-fade()`, prefixed or not, is refused by the
+    // URL pass, the functions named, since what it yields is fetched and
+    // never resolved: each of the third Judge's payloads, and one in any
+    // case, nested in another function or in a parsed value. One outside
+    // such a function is accepted.
+    //
+    // Falsification: `visit_function` not calling `substitution_within`
+    // fails it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_a_substitution_in_an_image_function() -> Result<(), Box<dyn std::error::Error>> {
+        let others = [
+            "a { background-image: image(attr(data-x)) }",
+            "a { --x: IMAGE-SET(VAR(--a) 1x) }",
+            "a { background: image-set(\"a.png\" calc(var(--r) * 1x)) }",
+            "a { background: cross-fade(url(a.png), image(env(x)), 50%) }",
+            "a { background-image: image-set(\"a.png\" 1x, var(--a) 2x) }",
+            "a { background: var(--x, image-set(var(--a) 1x)) }",
+        ];
+        for css in SUBSTITUTED_PAYLOADS.iter().chain(&others) {
+            match pack_of(css)? {
+                Err(Error::SubstitutionInImage { .. }) => {}
+                Err(e) => return Err(format!("{css}: expected the substitution, got {e}").into()),
+                Ok(pack) => return Err(format!("{css}: accepted as {}", pack.data()).into()),
+            }
+        }
+        let error = pack_of(SUBSTITUTED_PAYLOADS[0])?
+            .err()
+            .ok_or("accepted")?
+            .to_string();
+        assert!(error.contains("`var()` inside `image-set()`"), "{error}");
+        pack_of("a { --r: 2x; background: image-set(\"a.png\" 1x) var(--y) }")??;
+        Ok(())
+    }
+
+    // An `@import` or the stylesheet of a pack must be a stylesheet entry,
+    // its suffix matched in any case, which is compiled: an entry `.CSS` or
+    // `.Css` is compiled, so its URLs are refused, whether imported or the
+    // pack's own stylesheet; an import of an entry of any other name, or of
+    // the object URL the build made of one, is refused; and so is a pack
+    // whose stylesheet is not named as one.
+    //
+    // Falsification: `data` compiling only `.css`, `.scss` and `.sass` in
+    // lowercase, as before, or `visit_rule` resolving an @import of any
+    // entry, or skipping one of any object URL the build made, fails it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn compiles_and_imports_only_stylesheets() -> Result<(), Box<dyn std::error::Error>> {
+        let evil: &[u8] = b"a{background:url(https://e.com/x.png)}";
+        let pack = |table: &str, entry: &str| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(AssetPack::new(
+                zip_of(&[("table.css", table.as_bytes()), (entry, evil)])?,
+                "table.css",
+            ))
+        };
+        for (table, entry) in [
+            ("@import \"evil.CSS\";", "evil.CSS"),
+            ("@import url(evil.Css);", "evil.Css"),
+        ] {
+            match pack(table, entry)? {
+                Err(Error::UnresolvedUrl(named)) if named == "https://e.com/x.png" => {}
+                Err(e) => return Err(format!("{entry}: expected its URL refused, got {e}").into()),
+                Ok(pack) => return Err(format!("{entry}: accepted as {}", pack.data()).into()),
+            }
+        }
+        if let Ok(pack) = pack("@import \"evil.SCSS\";", "evil.SCSS")? {
+            return Err(format!("evil.SCSS: accepted as {}", pack.data()).into());
+        }
+        let made = object_url_for(evil, type_for("evil.txt"))?;
+        for (table, entry, named) in [
+            ("@import \"evil.txt\";".to_string(), "evil.txt", "evil.txt"),
+            ("@import \"evil\";".to_string(), "evil", "evil"),
+            (
+                format!("@import \"{made}\";\na {{ background: url(evil.txt) }}"),
+                "evil.txt",
+                made.as_str(),
+            ),
+        ] {
+            match pack(&table, entry)? {
+                Err(Error::UnresolvedImport(value)) if value == named => {}
+                Err(e) => return Err(format!("{table}: expected {named} named, got {e}").into()),
+                Ok(pack) => return Err(format!("{table}: accepted as {}", pack.data()).into()),
+            }
+        }
+        assert!(matches!(
+            AssetPack::new(zip_of(&[("table.CSS", evil)])?, "table.CSS"),
+            Err(Error::UnresolvedUrl(named)) if named == "https://e.com/x.png"
+        ));
+        let upper = AssetPack::new(zip_of(&[("table.CSS", b"a { color: red }")])?, "table.CSS")?;
+        assert_eq!(upper.data(), "a{color:red}");
+        assert!(matches!(
+            AssetPack::new(zip_of(&[("evil.txt", evil)])?, "evil.txt"),
+            Err(Error::NotAStylesheet(named)) if named == "evil.txt"
+        ));
+        pack("@import \"inner.Css\";", "inner.Css").map(|_| ()).ok();
+        let inner = AssetPack::new(
+            zip_of(&[
+                ("table.css", b"@import \"Inner.CSS\";"),
+                ("Inner.CSS", b"b{color:red}"),
+            ])?,
+            "table.css",
+        )?;
+        assert!(
+            inner.data().starts_with("@import \"data:"),
+            "{}",
+            inner.data()
+        );
+        Ok(())
+    }
 
     // Each check on the compiled CSS refuses, alone, what printing can
     // join into a fetch, so neither leans on the URL pass: the text a
     // dropped comment would leave, an escaped or upper-case url(), a
-    // src(), a string in an image-set() or a cross-fade() and an @import.
-    // Neither refuses a string that is only text, nor an allowed URL.
+    // src(), a string in an image-set() or a cross-fade(), a var(), env()
+    // or attr() within one, an @import of anything but a stylesheet the
+    // build compiled, and a url token after a backslash and a CR or an FF,
+    // which a browser reads as an LF. Neither refuses a string that is
+    // only text, nor an allowed URL, nor an escape that a no-break space
+    // ends, which is a name character to CSS.
+    //
+    // Falsification: `scanned` not preprocessing its text, or either check
+    // not refusing a substitution within an image function, or accepting
+    // an @import of any object URL made, fails it.
     #[test]
     fn each_output_check_refuses_alone() -> Result<(), Box<dyn std::error::Error>> {
-        let made: std::collections::HashSet<String> = ["blob:made".to_string()].into();
+        let made = output_check::Made {
+            urls: ["blob:made".to_string(), "blob:sheet".to_string()].into(),
+            stylesheets: ["blob:sheet".to_string()].into(),
+        };
         for css in [
             "a{background:url(\"https://e.com/x\")}",
             "a{background:url(https://e.com/x)}",
@@ -2326,6 +2597,18 @@ mod tests {
             "@import \"https://e.com/x\";",
             "@import url(https://e.com/x);",
             "a{background:url(data:image/svg+xml,x)}",
+            "@import \"blob:made\";",
+            "@import url(blob:made);",
+            "a{--x:image-set(var(--a) 1x)}",
+            "a{--x:image-set(var(--zz,\"https://e.com/x.png\") 1x)}",
+            "a{--x:image-set(env(zz,\"https://e.com/x.png\") 1x)}",
+            "a{background-image:-webkit-image-set(var(--a) 1x)}",
+            "a{--x:-webkit-cross-fade(var(--a),url(#f),50%)}",
+            "a{--x:image(attr(data-x))}",
+            "a{--x:image-set(\"blob:made\" calc(VAR(--r)*1x))}",
+            "a{--x:x\\\u{c}url(https://e.com/x)}",
+            "a{--x:x\\\rurl(https://e.com/x)}",
+            "a{--x:x\\\r\nurl(https://e.com/x)}",
         ] {
             assert!(
                 output_check::reparsed(css, "t.css", &made).is_err(),
@@ -2342,7 +2625,10 @@ mod tests {
             "a{--x:URL(\"blob:made\");content:\"url(https://e.com/x)\"}",
             "a{background:image-set(\"blob:made\" 1x) url(#f)}",
             "a{background:url(data:image/png;base64,AAAA)}",
-            "@import \"blob:made\";a{color:red}",
+            "@import \"blob:sheet\";a{color:red}",
+            "@import url(blob:sheet);a{color:red}",
+            "a{--r:2x;background:image-set(\"blob:made\" 1x) var(--r)}",
+            "a{--x:\\75\u{a0}rl(\"https://e.com/x\")}",
             "@supports (anchor-name:--x){a{anchor-name:--x;top:calc(anchor(--x bottom,0px) + 10px)}}",
         ] {
             output_check::reparsed(css, "t.css", &made)?;
