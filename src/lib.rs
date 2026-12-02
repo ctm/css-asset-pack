@@ -148,9 +148,10 @@ pub enum Error {
 
     #[error(
         "`{found}` inside `{function}()`; within an image function only \
-         strings, url()s, image functions, gradients, type(), calc(), min(), \
-         max(), clamp(), colors and plain values are accepted, since a \
-         browser could substitute anything else into a string it fetches"
+         strings outside parentheses, url()s, image functions, gradients, \
+         type(), calc(), min(), max(), clamp(), colors and plain values are \
+         accepted, since a browser could substitute anything else into a \
+         string it fetches, and does not fetch a string within parentheses"
     )]
     UnlistedInImage { function: String, found: String },
 
@@ -1556,16 +1557,29 @@ fn in_image(name: &str) -> InImage {
 
 /// The first thing within `tokens`, the arguments of an image function or
 /// of a function within one, that may not be there, nested ones included:
-/// a string where `strings` is false, a function [`in_image`] does not
-/// list, such as a `var()`, an `if()` or an author's `--f()`, a dashed
-/// ident, or a token other than an ident, a number, a dimension, a hash,
-/// a delim, a comma, whitespace or a bracket. Colors, lengths, angles,
-/// times, resolutions and URLs are accepted. A browser could substitute
-/// what is not listed into a string it fetches, so it is refused, however
-/// harmless it may be.
+/// a string where `strings` is false or within parentheses, a function
+/// [`in_image`] does not list, such as a `var()`, an `if()` or an author's
+/// `--f()`, a dashed ident, or a token other than an ident, a number, a
+/// dimension, a hash, a delim, a comma, whitespace or a parenthesis.
+/// Colors, lengths, angles, times, resolutions and URLs are accepted. A
+/// browser could substitute what is not listed into a string it fetches,
+/// so it is refused, however harmless it may be. A browser reads
+/// parentheses as a simple block, not a URL, so a string within them is
+/// never resolved and is refused too.
 fn unlisted_in_image(tokens: &TokenList, strings: bool) -> Option<String> {
+    let mut depth = 0_usize;
     tokens.0.iter().find_map(|token| match token {
-        TokenOrValue::Token(Token::String(string)) => (!strings).then(|| format!("\"{string}\"")),
+        TokenOrValue::Token(Token::String(string)) => {
+            (!strings || depth > 0).then(|| format!("\"{string}\""))
+        }
+        TokenOrValue::Token(Token::ParenthesisBlock) => {
+            depth += 1;
+            None
+        }
+        TokenOrValue::Token(Token::CloseParenthesis) => {
+            depth = depth.saturating_sub(1);
+            None
+        }
         TokenOrValue::Token(Token::Ident(name)) if name.starts_with("--") => Some(name.to_string()),
         TokenOrValue::Token(
             Token::UnquotedUrl(_)
@@ -1577,9 +1591,7 @@ fn unlisted_in_image(tokens: &TokenList, strings: bool) -> Option<String> {
             | Token::Comma
             | Token::Delim(_)
             | Token::Hash(_)
-            | Token::IDHash(_)
-            | Token::ParenthesisBlock
-            | Token::CloseParenthesis,
+            | Token::IDHash(_),
         )
         | TokenOrValue::Color(_)
         | TokenOrValue::Url(_)
@@ -1709,6 +1721,9 @@ impl AssetPack {
     ///   `calc()`, `min()`, `max()`, `clamp()`, colors and plain values are
     ///   accepted ([`Error::UnlistedInImage`]); a browser could substitute
     ///   anything else, a `var()` or an `if()`, into a string it fetches.
+    ///   A string within bare parentheses there is refused too, since a
+    ///   browser reads them as a simple block and the string is not
+    ///   resolved.
     /// - A comment inside a value lightningcss keeps as written is refused
     ///   ([`Error::CommentInValue`]), since the minified output drops it.
     /// - Each stylesheet's compiled CSS is checked twice more, by a re-parse
@@ -3080,6 +3095,50 @@ mod tests {
             "a { --x: -WEBKIT-IMAGE-SET(image-set(\"a.png\" 1x) 1x, \
              conic-gradient(from 0deg, hsl(0 50% 50%), light-dark(red, blue)) 2x) }",
             "a { --x: image(\"a.png\", rgba(0, 0, 0, clamp(0, 0.5, 1))) }",
+        ] {
+            pack_of(css)?.map_err(|e| format!("{css}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    // A browser reads parentheses within an image function as a simple
+    // block, not a URL, so the URL pass does not resolve a string within
+    // them; it refuses one, at any depth and within any function that
+    // takes strings, the string named. Parentheses that hold no string,
+    // and a string after them, pass.
+    //
+    // Falsification: `unlisted_in_image` accepting a string within
+    // parentheses where its function takes strings, as before, fails it:
+    // the output check `scanned` then refuses it as UnsafeOutput instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_a_string_in_parentheses_in_an_image_function()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (css, string) in [
+            (
+                "a { background-image: image-set(( \"a.png\" ) 1x) }",
+                "a.png",
+            ),
+            (
+                "a { background: image-set(\"a.png\" 1x, ((\"b.png\")) 2x) }",
+                "b.png",
+            ),
+            ("a { --x: image((\"a.png\")) }", "a.png"),
+            ("a { --x: cross-fade((\"a.png\"), red) }", "a.png"),
+            (
+                "a { --x: image-set(\"a.png\" type((\"image/png\")) 1x) }",
+                "image/png",
+            ),
+        ] {
+            match pack_of(css)? {
+                Err(Error::UnlistedInImage { found, .. }) if found == format!("\"{string}\"") => {}
+                Err(e) => return Err(format!("{css}: expected {string} unlisted, got {e}").into()),
+                Ok(pack) => return Err(format!("{css}: accepted as {}", pack.data()).into()),
+            }
+        }
+        for css in [
+            "a { --x: image-set(\"a.png\" calc((1 + 1) * 1x)) }",
+            "a { --x: image-set((1x) \"a.png\") }",
         ] {
             pack_of(css)?.map_err(|e| format!("{css}: {e}"))?;
         }
