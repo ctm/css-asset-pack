@@ -12,7 +12,8 @@ use {
         properties::{
             Property,
             custom::{
-                CustomProperty, CustomPropertyName, Token, TokenList, TokenOrValue, UnresolvedColor,
+                CustomProperty, CustomPropertyName, Function, Token, TokenList, TokenOrValue,
+                UnresolvedColor,
             },
         },
         rules::{
@@ -24,13 +25,13 @@ use {
         },
         stylesheet::{ParserOptions, PrinterOptions, StyleSheet},
         traits::ToCss,
-        values::url::Url,
+        values::{image::Image, syntax::ParsedComponent, url::Url},
         visit_types,
         visitor::{Visit, VisitTypes, Visitor},
     },
     std::{
         collections::HashMap,
-        io::{self, Read, Seek},
+        io::{self, Read, Seek, SeekFrom},
         string::FromUtf8Error,
         sync::{Arc, RwLock},
     },
@@ -91,7 +92,41 @@ pub enum Error {
          name to nest; give it one, as `layer(name)`"
     )]
     AnonymousLayerImport(String),
+
+    #[error(
+        "`url({0})` names no entry in the pack; a url() may name only an \
+         entry of the pack, a `data:` URI or a `#fragment`"
+    )]
+    UnresolvedUrl(String),
+
+    #[error(
+        "`@import {0}` names no entry in the pack; an @import may name only \
+         an entry of the pack"
+    )]
+    UnresolvedImport(String),
+
+    #[error("the pack is {size} bytes, more than the {limit} a pack may be")]
+    PackTooLarge { size: u64, limit: u64 },
+
+    #[error("{name} is more than the {limit} bytes an entry may be, unpacked")]
+    EntryTooLarge { name: String, limit: u64 },
+
+    #[error("the pack's entries are more than the {limit} bytes they may be, unpacked")]
+    UnpackedTooLarge { limit: u64 },
 }
+
+/// The most bytes a pack's zip may be (C16 of mb2's
+/// `doc/ui-skinning-plan-2233.md`): 8 MiB.
+pub const MAX_PACK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The most bytes one entry of a pack may be once unpacked, and the most a
+/// bare stylesheet ([`AssetPack::from_css`]) may be: 4 MiB.
+pub const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The most bytes the entries a pack uses may be once unpacked, all told:
+/// [`MAX_PACK_BYTES`], so a zip whose entries compress far better than any
+/// real asset (a zip bomb) is refused however small the zip is.
+pub const MAX_UNPACKED_BYTES: u64 = MAX_PACK_BYTES;
 
 /// A CSS syntax error, located within the CSS that was checked.
 ///
@@ -768,9 +803,12 @@ impl From<ObjUrlHolder> for Option<String> {
 }
 
 struct Builder<R> {
-    archive: ZipArchive<R>,
+    /// The pack's zip, `None` for a bare stylesheet, which has no entries.
+    archive: Option<ZipArchive<R>>,
     object_urls: HashMap<String, ObjUrlHolder>,
     visit_pass: Option<VisitPass>,
+    /// The bytes of the entries read so far, unpacked.
+    unpacked: u64,
 }
 
 // On the web the asset bytes become a revocable blob Object URL. Off the web
@@ -813,18 +851,56 @@ fn type_for(url: &str) -> Option<&'static str> {
 }
 
 impl<R: Read + Seek> Builder<R> {
-    fn new(archive: ZipArchive<R>) -> Self {
+    fn new(archive: Option<ZipArchive<R>>) -> Self {
         Self {
             archive,
             object_urls: Default::default(),
             visit_pass: Default::default(),
+            unpacked: 0,
         }
+    }
+
+    /// The bytes of entry `name`, unpacked, refused when they are more than
+    /// [`MAX_ENTRY_BYTES`] or bring the entries read to more than
+    /// [`MAX_UNPACKED_BYTES`]. The size a zip declares for an entry is
+    /// checked first, but not trusted: no more than one byte past the limit
+    /// is ever read.
+    fn entry(&mut self, name: &str) -> Result<Vec<u8>, Error> {
+        use Error::*;
+
+        let archive = self
+            .archive
+            .as_mut()
+            .ok_or(CantFind(ZipError::FileNotFound))?;
+        let file = archive.by_name(name).map_err(CantFind)?;
+        let too_large = || EntryTooLarge {
+            name: name.to_string(),
+            limit: MAX_ENTRY_BYTES,
+        };
+        if file.size() > MAX_ENTRY_BYTES {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_ENTRY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(CantRead)?;
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size > MAX_ENTRY_BYTES {
+            return Err(too_large());
+        }
+        self.unpacked = self.unpacked.saturating_add(size);
+        if self.unpacked > MAX_UNPACKED_BYTES {
+            return Err(UnpackedTooLarge {
+                limit: MAX_UNPACKED_BYTES,
+            });
+        }
+        Ok(bytes)
     }
 
     fn data(&mut self, filename: &str) -> Result<Vec<u8>, Error> {
         use Error::*;
 
-        let mut file = self.archive.by_name(filename).map_err(CantFind)?;
+        let bytes = self.entry(filename)?;
         let is_sass = filename.ends_with(".scss") || filename.ends_with(".sass");
         #[cfg(not(feature = "sasso"))]
         if is_sass {
@@ -833,43 +909,48 @@ impl<R: Read + Seek> Builder<R> {
         let needs_css_processing = is_sass || filename.ends_with(".css");
 
         if needs_css_processing {
-            let css_source = {
-                let mut css_source = String::new();
-                file.read_to_string(&mut css_source).map_err(CantRead)?;
-                drop(file); // Shouldn't be needed, IMO
-                #[cfg(feature = "sasso")]
-                if is_sass {
-                    css_source = sasso::compile(&css_source, &sasso::Options::default())
-                        .map_err(Error::CantParseSass)?;
-                }
+            let css_source = String::from_utf8(bytes).map_err(NotUtf8)?;
+            #[cfg(feature = "sasso")]
+            let css_source = if is_sass {
+                sasso::compile(&css_source, &sasso::Options::default())
+                    .map_err(Error::CantParseSass)?
+            } else {
                 css_source
             };
-            let mut parsed_css = parse_stylesheet(&css_source, filename, None)
-                .map_err(|e| CantParse(e.to_string()))?;
-
-            let incoming_visit_pass = self.visit_pass;
-
-            self.visit_pass = Some(VisitPass::Urls);
-            parsed_css.visit(self)?;
-
-            self.visit_pass = Some(VisitPass::Rules);
-            parsed_css.visit(self)?;
-
-            self.visit_pass = incoming_visit_pass;
-
-            Ok(parsed_css
-                .to_css(PrinterOptions {
-                    minify: true,
-                    ..Default::default()
-                })
-                .map_err(CantSerialize)?
-                .code
-                .into())
+            Ok(self.compile_css(&css_source, filename)?.into())
         } else {
-            let mut result = vec![0; file.size().try_into().unwrap()];
-            file.read_exact(&mut result).map_err(CantRead)?;
-            Ok(result)
+            Ok(bytes)
         }
+    }
+
+    /// `css_source` with each `url()` and `@import` that names an entry of
+    /// the pack pointing at that entry's object URL, printed minified. One
+    /// that names no entry is refused ([`Error::UnresolvedUrl`],
+    /// [`Error::UnresolvedImport`]), but for a `url()` of a `data:` URI or
+    /// of a `#fragment`, which fetch nothing.
+    fn compile_css(&mut self, css_source: &str, filename: &str) -> Result<String, Error> {
+        use Error::*;
+
+        let mut parsed_css =
+            parse_stylesheet(css_source, filename, None).map_err(|e| CantParse(e.to_string()))?;
+
+        let incoming_visit_pass = self.visit_pass;
+
+        self.visit_pass = Some(VisitPass::Urls);
+        parsed_css.visit(self)?;
+
+        self.visit_pass = Some(VisitPass::Rules);
+        parsed_css.visit(self)?;
+
+        self.visit_pass = incoming_visit_pass;
+
+        Ok(parsed_css
+            .to_css(PrinterOptions {
+                minify: true,
+                ..Default::default()
+            })
+            .map_err(CantSerialize)?
+            .code)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -894,39 +975,134 @@ impl<R: Read + Seek> Builder<R> {
         *(self.object_urls.get_mut(url).unwrap()) = Computed(object_url.clone());
         Ok(object_url)
     }
+
+    /// Whether `url` is an object URL this build made, so is resolved
+    /// already.
+    fn made(&self, url: &str) -> bool {
+        self.object_urls
+            .values()
+            .any(|v| matches!(v, ObjUrlHolder::Computed(object_url) if object_url == url))
+    }
+
+    /// Resolves the URLs of a `@property` rule's initial value, which
+    /// lightningcss's visitor does not visit, as the URL pass would.
+    fn visit_component<'i>(&mut self, component: &mut ParsedComponent<'i>) -> Result<(), Error> {
+        let incoming_visit_pass = self.visit_pass.replace(VisitPass::Urls);
+        let result = match component {
+            ParsedComponent::Url(url) => self.visit_url(url),
+            ParsedComponent::Image(image) => self.visit_image(image),
+            ParsedComponent::Repeated { components, .. } => components
+                .iter_mut()
+                .try_for_each(|component| self.visit_component(component)),
+            ParsedComponent::TokenList(tokens) => tokens.visit(self),
+            _ => Ok(()),
+        };
+        self.visit_pass = incoming_visit_pass;
+        result
+    }
+}
+
+/// Whether a `url()` of `url` fetches nothing, so needs no entry: a `data:`
+/// URI, whose bytes are in the CSS already, or a `#fragment`, which names an
+/// element of the document, as an SVG filter or mask does.
+fn fetches_nothing(url: &str) -> bool {
+    url.starts_with('#')
+        || url
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
+/// The object URL of the entry `url` names, `unresolved(url)` when it names
+/// none.
+fn resolved<R: Read + Seek>(
+    builder: &mut Builder<R>,
+    url: &str,
+    unresolved: fn(String) -> Error,
+) -> Result<String, Error> {
+    builder.object_url(url).map_err(|e| match e {
+        Error::CantFind(ZipError::FileNotFound) => unresolved(url.to_string()),
+        e => e,
+    })
 }
 
 impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
     type Error = Error;
 
+    // The URL pass visits images and functions too, for the URLs lightningcss
+    // keeps where `visit_url` cannot reach them (`visit_image`,
+    // `visit_function`).
     fn visit_types(&self) -> VisitTypes {
         match &self.visit_pass {
             None => unreachable!(),
-            Some(VisitPass::Urls) => visit_types!(URLS),
+            Some(VisitPass::Urls) => visit_types!(URLS | IMAGES | FUNCTIONS),
             Some(VisitPass::Rules) => visit_types!(RULES),
         }
     }
 
     fn visit_url(&mut self, url: &mut Url<'i>) -> Result<(), Self::Error> {
-        match self.object_url(&url.url) {
-            Ok(u) => url.url = u.into(),
-            Err(Error::CantFind(_)) => {}
-            Err(e) => return Err(e),
+        if !fetches_nothing(&url.url) && !self.made(&url.url) {
+            url.url = resolved(self, &url.url, Error::UnresolvedUrl)?.into();
         }
         Ok(())
     }
 
-    // Need visit_rule because the url in an @import isn't visited by visit_url
-    fn visit_rule(&mut self, rule: &mut CssRule<'i>) -> Result<(), Self::Error> {
-        if let CssRule::Import(import) = rule {
-            if import.url.starts_with("blob:") {
-                // info!("looks like @import urls are now visited");
-            } else {
-                import.url = self.object_url(&import.url)?.into();
+    // lightningcss's visitor does not descend into an `image-set()`'s
+    // options, so they are walked here.
+    fn visit_image(&mut self, image: &mut Image<'i>) -> Result<(), Self::Error> {
+        match image {
+            Image::Url(url) => self.visit_url(url),
+            Image::ImageSet(set) => set
+                .options
+                .iter_mut()
+                .try_for_each(|option| self.visit_image(&mut option.image)),
+            Image::None | Image::Gradient(_) => Ok(()),
+        }
+    }
+
+    // A function lightningcss keeps unparsed, as in a custom property, is
+    // a name and its arguments, so the string an `image()` or `image-set()`
+    // fetches is no `Url` to it; each such string is resolved here.
+    fn visit_function(&mut self, function: &mut Function<'i>) -> Result<(), Self::Error> {
+        if is_image_function(&function.name) {
+            for token in &mut function.arguments.0 {
+                if let TokenOrValue::Token(Token::String(url)) = token
+                    && !fetches_nothing(url)
+                    && !self.made(url)
+                {
+                    *url = resolved(self, url, Error::UnresolvedUrl)?.into();
+                }
             }
         }
-        Ok(())
+        function.visit_children(self)
     }
+
+    // Need visit_rule because the url in an @import isn't visited by visit_url,
+    // nor is a `@property` rule's initial value, which a `var()` can fetch.
+    fn visit_rule(&mut self, rule: &mut CssRule<'i>) -> Result<(), Self::Error> {
+        match rule {
+            CssRule::Import(import) if !self.made(&import.url) => {
+                import.url = resolved(self, &import.url, Error::UnresolvedImport)?.into();
+            }
+            CssRule::Property(property) => {
+                if let Some(initial_value) = &mut property.initial_value {
+                    self.visit_component(initial_value)?;
+                }
+            }
+            _ => {}
+        }
+        rule.visit_children(self)
+    }
+}
+
+/// Whether a function named `name` fetches a string argument as a URL:
+/// `image()` and `image-set()`, prefixed or not.
+fn is_image_function(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name
+        .strip_prefix('-')
+        .and_then(|prefixed| prefixed.split_once('-').map(|(_, name)| name))
+        .unwrap_or(&name);
+    matches!(name, "image" | "image-set")
 }
 
 /*
@@ -968,11 +1144,58 @@ pub struct AssetPack {
 }
 
 impl AssetPack {
-    pub fn new<R: Read + Seek>(reader: R, top_level: &str) -> Result<Self, Error> {
+    /// The pack in the zip `reader` reads, its stylesheet the entry
+    /// `top_level`, compiled.
+    ///
+    /// The compiler is the security boundary of a pack (C16 of mb2's
+    /// `doc/ui-skinning-plan-2233.md`): what it refuses no pack can load.
+    /// - A `url()` must name an entry of the zip, or be a `data:` URI or a
+    ///   `#fragment`, which fetch nothing; any other is refused, an
+    ///   `http:`, `https:`, `blob:` or root-relative one included
+    ///   ([`Error::UnresolvedUrl`]).
+    /// - An `@import` must name an entry of the zip; a `data:` one is
+    ///   refused too, since its CSS would escape the compiler
+    ///   ([`Error::UnresolvedImport`]).
+    /// - An entry is named exactly, from the root of the zip, whichever
+    ///   stylesheet names it: no query, no fragment, no `./` or `../`.
+    /// - The zip may be at most [`MAX_PACK_BYTES`] ([`Error::PackTooLarge`]),
+    ///   each entry it uses at most [`MAX_ENTRY_BYTES`] unpacked
+    ///   ([`Error::EntryTooLarge`]), and those entries at most
+    ///   [`MAX_UNPACKED_BYTES`] unpacked all told
+    ///   ([`Error::UnpackedTooLarge`]).
+    pub fn new<R: Read + Seek>(mut reader: R, top_level: &str) -> Result<Self, Error> {
         use Error::*;
 
-        let mut builder = Builder::new(ZipArchive::new(reader).map_err(CantReadZipFile)?);
+        let size = reader.seek(SeekFrom::End(0)).map_err(CantRead)?;
+        if size > MAX_PACK_BYTES {
+            return Err(PackTooLarge {
+                size,
+                limit: MAX_PACK_BYTES,
+            });
+        }
+        reader.rewind().map_err(CantRead)?;
+        let mut builder = Builder::new(Some(ZipArchive::new(reader).map_err(CantReadZipFile)?));
         let data = builder.data(top_level)?.try_into().map_err(NotUtf8)?;
+        Ok(Self {
+            data,
+            #[cfg(target_arch = "wasm32")]
+            object_urls: builder.into_object_urls(),
+        })
+    }
+
+    /// A bare stylesheet, `css`, compiled as [`AssetPack::new`] compiles a
+    /// pack's, in a pack of no other entries: so a `url()` must be a `data:`
+    /// URI or a `#fragment`, and no `@import` is accepted. `css` may be at
+    /// most [`MAX_ENTRY_BYTES`]. `filename` names it in an error.
+    pub fn from_css(css: &str, filename: &str) -> Result<Self, Error> {
+        if u64::try_from(css.len()).unwrap_or(u64::MAX) > MAX_ENTRY_BYTES {
+            return Err(Error::EntryTooLarge {
+                name: filename.to_string(),
+                limit: MAX_ENTRY_BYTES,
+            });
+        }
+        let mut builder = Builder::<io::Empty>::new(None);
+        let data = builder.compile_css(css, filename)?;
         Ok(Self {
             data,
             #[cfg(target_arch = "wasm32")]
@@ -1691,6 +1914,260 @@ mod tests {
             "expected the @import in the pack layer, got: {wrapped}"
         );
         assert_eq!(wrapped.matches("@import").count(), 1, "{wrapped}");
+        Ok(())
+    }
+
+    /// A zip of `entries`, each deflated, as a pack author's zip tool makes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn zip_of(entries: &[(&str, &[u8])]) -> Result<Cursor<Vec<u8>>, Box<dyn std::error::Error>> {
+        use {
+            std::io::Write,
+            zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions},
+        };
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            writer.start_file(*name, options)?;
+            writer.write_all(bytes)?;
+        }
+        let mut zip = writer.finish()?;
+        zip.set_position(0);
+        Ok(zip)
+    }
+
+    /// The pack of `table.css`, `css`, beside an entry `a.png`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pack_of(css: &str) -> Result<Result<AssetPack, Error>, Box<dyn std::error::Error>> {
+        Ok(AssetPack::new(
+            zip_of(&[("table.css", css.as_bytes()), ("a.png", b"png")])?,
+            "table.css",
+        ))
+    }
+
+    // A url() that names no entry of the zip is refused, the value named:
+    // an external one, a root-relative one, a `blob:` one, and one that
+    // names an entry but not exactly, wherever in the CSS it is — a custom
+    // property, a value lightningcss leaves unparsed, an `image-set()` or
+    // `image()` string, parsed or not, a `@font-face` source, a nested rule,
+    // a `@property` rule's initial value, nested or repeated.
+    //
+    // Falsification: `visit_url` leaving a URL it cannot resolve as it was,
+    // as it did before C16, or dropping `visit_image`, `visit_function` or
+    // `visit_component`, fails it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_a_url_that_names_no_entry() -> Result<(), Box<dyn std::error::Error>> {
+        for value in [
+            "missing.png",
+            "https://example.com/x.png",
+            "http://example.com/x.png",
+            "//example.com/x.png",
+            "/static/x.png",
+            "blob:https://example.com/0f0f",
+            "file:///etc/passwd",
+            "./a.png",
+            "a.png?v=1",
+            "A.PNG",
+        ] {
+            for css in [
+                format!("a {{ background: url(\"{value}\") }}"),
+                format!("a {{ --x: url({value}) }}"),
+                format!("a {{ background: url({value}) var(--y) }}"),
+                format!("a {{ background-image: image-set(\"{value}\" 1x) }}"),
+                format!("@font-face {{ font-family: X; src: url({value}) format(\"woff2\") }}"),
+                format!("@media print {{ a {{ cursor: url(\"{value}\"), auto }} }}"),
+                format!("a {{ --x: image-set(\"{value}\" 1x) }}"),
+                format!("a {{ background: -webkit-image-set(\"{value}\" 1x) var(--y) }}"),
+                format!("a {{ content: image(\"{value}\") }}"),
+                format!(
+                    "@property --p {{ syntax: \"<url>\"; inherits: false; \
+                     initial-value: url({value}) }}"
+                ),
+                format!(
+                    "@layer l {{ @supports (display: grid) {{ @property --q {{ \
+                     syntax: \"<image>+\"; inherits: false; \
+                     initial-value: url(a.png) url({value}) }} }} }}"
+                ),
+            ] {
+                match pack_of(&css)? {
+                    Err(Error::UnresolvedUrl(named)) if named == value => {}
+                    Err(e) => return Err(format!("{css}: expected {value} named, got {e}").into()),
+                    Ok(pack) => return Err(format!("{css}: accepted as {}", pack.data()).into()),
+                }
+            }
+        }
+        let error = pack_of("a { background: url(https://example.com/x.png) }")?
+            .err()
+            .ok_or("accepted")?
+            .to_string();
+        assert!(
+            error.contains("`url(https://example.com/x.png)`"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    // An @import that names no entry of the zip is refused, the value
+    // named, a `data:` one included, whose CSS would escape the compiler.
+    //
+    // Falsification: `visit_rule` passing a `blob:` @import through, as it
+    // did before C16, or accepting a `data:` one, fails it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_an_import_that_names_no_entry() -> Result<(), Box<dyn std::error::Error>> {
+        for value in [
+            "missing.css",
+            "https://example.com/x.css",
+            "blob:https://example.com/0f0f",
+            "data:text/css,a{background:url(https://example.com/x.png)}",
+        ] {
+            let css = format!("@import url(\"{value}\");\na {{ color: red }}");
+            match pack_of(&css)? {
+                Err(Error::UnresolvedImport(named)) if named == value => {}
+                Err(e) => return Err(format!("{css}: expected {value} named, got {e}").into()),
+                Ok(pack) => return Err(format!("{css}: accepted as {}", pack.data()).into()),
+            }
+        }
+        let error = pack_of("@import \"missing.css\";")?
+            .err()
+            .ok_or("accepted")?
+            .to_string();
+        assert!(error.contains("`@import missing.css`"), "{error}");
+        Ok(())
+    }
+
+    // A stylesheet the pack imports is held to the same rule.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_a_url_in_an_imported_entry() -> Result<(), Box<dyn std::error::Error>> {
+        let zip = zip_of(&[
+            ("table.css", b"@import \"inner.css\";"),
+            (
+                "inner.css",
+                b"a { background: url(https://example.com/x.png) }",
+            ),
+        ])?;
+        assert!(matches!(
+            AssetPack::new(zip, "table.css"),
+            Err(Error::UnresolvedUrl(named)) if named == "https://example.com/x.png"
+        ));
+        Ok(())
+    }
+
+    // A url() of an entry, of a `data:` URI or of a `#fragment` is
+    // accepted, the entry's rewritten and the other two left as they are.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn accepts_entries_data_uris_and_fragments() -> Result<(), Box<dyn std::error::Error>> {
+        let pack = pack_of(
+            "a { background: url(a.png) } b { background: url(data:image/gif;base64,R0lG) } \
+             c { filter: url(#blur) } d { background: url(DATA:image/gif;base64,R0lG) } \
+             e { --x: image-set(\"a.png\" 1x); background: image-set(\"a.png\" 2x) } \
+             @property --p { syntax: \"<url>\"; inherits: false; initial-value: url(a.png) }",
+        )??;
+        let data = pack.data();
+        assert!(!data.contains("a.png"), "{data}");
+        assert_eq!(data.matches(";base64,cG5n").count(), 4, "{data}");
+        assert!(data.contains("url(data:image/gif;base64,R0lG)"), "{data}");
+        assert!(data.contains("url(#blur)"), "{data}");
+        assert!(data.contains("url(DATA:image/gif;base64,R0lG)"), "{data}");
+        Ok(())
+    }
+
+    // A zip of more than MAX_PACK_BYTES is refused before it is read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_a_pack_too_large() {
+        let size = MAX_PACK_BYTES + 1;
+        let zip = Cursor::new(vec![0; usize::try_from(size).unwrap_or(usize::MAX)]);
+        assert!(matches!(
+            AssetPack::new(zip, "table.css"),
+            Err(Error::PackTooLarge { size: s, limit: MAX_PACK_BYTES }) if s == size
+        ));
+    }
+
+    // An entry is measured unpacked, so a few kilobytes of zip that unpack
+    // to more than MAX_ENTRY_BYTES are refused, as is the top-level
+    // stylesheet; an entry of exactly MAX_ENTRY_BYTES is accepted.
+    //
+    // Falsification: measuring an entry by its compressed size fails it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_an_entry_too_large_unpacked() -> Result<(), Box<dyn std::error::Error>> {
+        let limit = usize::try_from(MAX_ENTRY_BYTES)?;
+        let css: &[u8] = b"a { background: url(big.png) }";
+        let zip = zip_of(&[("table.css", css), ("big.png", &vec![0; limit + 1])])?;
+        assert!(zip.get_ref().len() < 64 * 1024, "the zip is small");
+        assert!(matches!(
+            AssetPack::new(zip, "table.css"),
+            Err(Error::EntryTooLarge { name, limit: MAX_ENTRY_BYTES }) if name == "big.png"
+        ));
+
+        let zip = zip_of(&[("table.css", css), ("big.png", &vec![0; limit])])?;
+        AssetPack::new(zip, "table.css")?;
+
+        let mut big_css = b"a{}".repeat(limit / 3 + 1);
+        big_css.truncate(limit + 1);
+        let zip = zip_of(&[("table.css", &big_css)])?;
+        assert!(matches!(
+            AssetPack::new(zip, "table.css"),
+            Err(Error::EntryTooLarge { name, .. }) if name == "table.css"
+        ));
+        Ok(())
+    }
+
+    // The entries a pack uses may be no more than MAX_UNPACKED_BYTES
+    // unpacked all told, though each is within MAX_ENTRY_BYTES.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_entries_too_large_unpacked_all_told() -> Result<(), Box<dyn std::error::Error>> {
+        let third = vec![0; usize::try_from(MAX_UNPACKED_BYTES / 3 + 1)?];
+        let zip = zip_of(&[
+            (
+                "table.css",
+                b"a { background: url(1.png), url(2.png), url(3.png) }",
+            ),
+            ("1.png", &third),
+            ("2.png", &third),
+            ("3.png", &third),
+        ])?;
+        assert!(matches!(
+            AssetPack::new(zip, "table.css"),
+            Err(Error::UnpackedTooLarge {
+                limit: MAX_UNPACKED_BYTES
+            })
+        ));
+        Ok(())
+    }
+
+    // A bare stylesheet is a pack of no other entries: a `data:` URI and a
+    // `#fragment` pass, any other url() and every @import are refused, and
+    // so is one of more than MAX_ENTRY_BYTES.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn compiles_a_bare_stylesheet_as_a_pack() -> Result<(), Box<dyn std::error::Error>> {
+        let pack = AssetPack::from_css(
+            "a { background: url(data:image/gif;base64,R0lG); filter: url(#f) }",
+            "style.css",
+        )?;
+        assert_eq!(
+            pack.data(),
+            "a{background:url(data:image/gif;base64,R0lG);filter:url(#f)}"
+        );
+        assert!(matches!(
+            AssetPack::from_css("a { background: url(a.png) }", "style.css"),
+            Err(Error::UnresolvedUrl(named)) if named == "a.png"
+        ));
+        assert!(matches!(
+            AssetPack::from_css("@import \"https://example.com/x.css\";", "style.css"),
+            Err(Error::UnresolvedImport(named)) if named == "https://example.com/x.css"
+        ));
+        let big = "a{}".repeat(usize::try_from(MAX_ENTRY_BYTES)? / 3 + 1);
+        assert!(matches!(
+            AssetPack::from_css(&big, "style.css"),
+            Err(Error::EntryTooLarge { name, .. }) if name == "style.css"
+        ));
         Ok(())
     }
 }
