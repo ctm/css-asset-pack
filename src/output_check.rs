@@ -4,13 +4,13 @@
 //! tokens the URL pass saw apart, as a dropped comment once did, so what
 //! the pass rewrote is not trusted: every URL the compiled CSS could fetch
 //! must be an object URL this build made of an entry, an allowed `data:`
-//! URI or a `#fragment` ([`allowed`]), an `@import` must be an object URL
-//! of a stylesheet this build compiled, and a function that takes images
-//! may hold only what is listed there ([`super::unlisted_in_image`]),
-//! since a browser could substitute anything else into a string it
-//! fetches, which no check has read. Two independent checks hold it to that, so a
-//! hole in one need not be a hole in the boundary, and the stylesheet is
-//! refused if either refuses:
+//! URI or a `#fragment` ([`allowed`]), no `@import` may remain, since the
+//! compiler inlines each, and a function that takes images may hold only
+//! what is listed there ([`super::unlisted_in_image`]), since a browser
+//! could substitute anything else into a string it fetches, which no check
+//! has read. Two independent checks hold it to that, so a hole in one need
+//! not be a hole in the boundary, and the stylesheet is refused if either
+//! refuses:
 //! - [`reparsed`] parses the compiled CSS again with lightningcss and walks
 //!   every URL its tree holds;
 //! - [`scanned`] reads the text itself, preprocessed and tokenized as
@@ -37,9 +37,6 @@ use {
 pub(super) struct Made {
     /// Each object URL the build made.
     pub(super) urls: HashSet<String>,
-    /// Those of stylesheets, which the build compiled, the only ones an
-    /// `@import` may load.
-    pub(super) stylesheets: HashSet<String>,
 }
 
 /// Whether the compiled CSS may fetch `url`: an object URL this build made
@@ -69,8 +66,8 @@ const SCANNED: &str = "scan of the compiled CSS's text";
 /// `@property` rule's initial value, and in what lightningcss keeps as
 /// tokens a function named `url` or `src` in any case, which must hold one
 /// string, a string an `image()`, `image-set()` or `cross-fade()` holds, a
-/// url token and a bad url token. An `@import` must be of a stylesheet the
-/// build compiled. Anything within an `image()`, `image-set()` or
+/// url token and a bad url token. An `@import` is refused, an unknown rule
+/// named `import` in any case too. Anything within an `image()`, `image-set()` or
 /// `cross-fade()` that [`unlisted_in_image`] does not list is refused, and
 /// so is a comment kept among tokens, since the printer would drop it.
 pub(super) fn reparsed(css: &str, filename: &str, made: &Made) -> Result<(), Error> {
@@ -153,8 +150,9 @@ impl<'i> Visitor<'i> for Verifier<'_> {
 
     fn visit_rule(&mut self, rule: &mut CssRule<'i>) -> Result<(), Self::Error> {
         match rule {
-            CssRule::Import(import) if !self.made.stylesheets.contains(&*import.url) => {
-                return Err(refuse(REPARSED, &import.url));
+            CssRule::Import(import) => return Err(refuse(REPARSED, &import.url)),
+            CssRule::Unknown(unknown) if unknown.name.eq_ignore_ascii_case("import") => {
+                return Err(refuse(REPARSED, "@import"));
             }
             CssRule::Property(property) => {
                 if let Some(initial_value) = &mut property.initial_value {
@@ -196,20 +194,12 @@ enum Holder {
 /// prefixed or not. Within one of those, as [`unlisted_in_image`] says, a
 /// function [`in_image`] does not list, a dashed ident, a string in a
 /// plain function or a parenthesis, a `[`, a `{`, a `:`, a `;` and an `@`
-/// are refused. An `@import`'s string or `url()` must be of a
-/// stylesheet the build compiled, and anything else after it is refused. A
-/// string elsewhere is text, as `content` holds, and is skipped.
+/// are refused. An `@import` is refused, its name matched as any name is.
+/// A string elsewhere is text, as `content` holds, and is skipped.
 pub(super) fn scanned(css: &str, made: &Made) -> Result<(), Error> {
     let text: Vec<char> = without_comments(&preprocessed(css)).chars().collect();
     let check = |url: &str| {
         if allowed(url, made) {
-            Ok(())
-        } else {
-            Err(refuse(SCANNED, url))
-        }
-    };
-    let check_import = |url: &str| {
-        if made.stylesheets.contains(url) {
             Ok(())
         } else {
             Err(refuse(SCANNED, url))
@@ -258,24 +248,10 @@ pub(super) fn scanned(css: &str, made: &Made) -> Result<(), Error> {
             }
             '@' => {
                 let (name, next) = read_name(&text, i + 1);
-                i = next;
                 if name.eq_ignore_ascii_case("import") {
-                    i = skip_whitespace(&text, i);
-                    let (url, next) = match text.get(i) {
-                        Some('"' | '\'') => read_string(&text, i),
-                        Some(c) if is_name_char(*c) || *c == '\\' => {
-                            let (name, next) = read_name(&text, i);
-                            if !is_url_function(&name) || text.get(next) != Some(&'(') {
-                                return Err(refuse(SCANNED, "@import"));
-                            }
-                            read_url_argument(&text, next + 1)
-                                .ok_or_else(|| Error::BadUrlFunction(name.clone()))?
-                        }
-                        _ => return Err(refuse(SCANNED, "@import")),
-                    };
-                    check_import(&url)?;
-                    i = next;
+                    return Err(refuse(SCANNED, "@import"));
                 }
+                i = next;
             }
             c if is_name_char(c) || c == '\\' => {
                 let (name, next) = read_name(&text, i);

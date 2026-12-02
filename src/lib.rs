@@ -20,7 +20,9 @@ use {
             CssRule, CssRuleList, Location,
             font_face::{FontFaceProperty, FontFaceRule},
             font_palette_values::FontPaletteValuesProperty,
+            import::ImportRule,
             layer::{LayerBlockRule, LayerName},
+            supports::SupportsCondition,
             view_transition::ViewTransitionProperty,
         },
         stylesheet::{ParserOptions, PrinterOptions, StyleSheet},
@@ -44,9 +46,9 @@ mod output_check;
 
 pub use manifest::{BuildsOn, MANIFEST, Manifest, PackHost};
 
-// This is needed because the url in an @import isn't visited during a url
-// visit, but if we try to visit Urls and Rules at the same time, then Urls
-// within rules aren't visited.
+// This is needed because a `@property` rule's initial value isn't visited
+// during a url visit, but if we try to visit Urls and Rules at the same
+// time, then Urls within rules aren't visited.
 #[derive(Clone, Copy)]
 enum VisitPass {
     Urls,
@@ -72,6 +74,32 @@ pub enum Error {
 
     #[error("loop detected looking up {0}")]
     LoopDetected(String),
+
+    #[error(
+        "the stylesheets include each other in a cycle, by `@import` or \
+         `url()`: {0}"
+    )]
+    StylesheetCycle(String),
+
+    #[error(
+        "the stylesheets nest more than {limit} deep, each `@import` or \
+         `url()` of a stylesheet one more"
+    )]
+    StylesheetsTooDeep { limit: usize },
+
+    #[error(
+        "an `@import` inside a block, which a browser ignores; an `@import` \
+         may stand only at the top of a stylesheet, before every rule but \
+         `@charset` and `@layer` statements"
+    )]
+    MisplacedImport,
+
+    #[error(
+        "`{0}` declares a `@namespace` and imports or is imported; an \
+         imported stylesheet is inlined, and a namespace inlined would hold \
+         beyond the stylesheet that declares it"
+    )]
+    NamespaceWithImport(String),
 
     #[error("can't convert to utf-8: #{0}")]
     NotUtf8(FromUtf8Error),
@@ -151,7 +179,10 @@ pub enum Error {
     #[error("{name} is more than the {limit} bytes an entry may be, unpacked")]
     EntryTooLarge { name: String, limit: u64 },
 
-    #[error("the pack's entries are more than the {limit} bytes they may be, unpacked")]
+    #[error(
+        "the pack's entries are more than the {limit} bytes they may be, \
+         unpacked, a stylesheet counted once for each `@import` of it"
+    )]
     UnpackedTooLarge { limit: u64 },
 
     #[error("pack.json is not JSON: {0}")]
@@ -186,8 +217,15 @@ pub const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The most bytes the entries a pack uses may be once unpacked, all told:
 /// [`MAX_PACK_BYTES`], so a zip whose entries compress far better than any
-/// real asset (a zip bomb) is refused however small the zip is.
+/// real asset (a zip bomb) is refused however small the zip is. A
+/// stylesheet is counted once for each `@import` of it, since each is
+/// inlined, so imports repeated cannot amplify the compiled CSS past it.
 pub const MAX_UNPACKED_BYTES: u64 = MAX_PACK_BYTES;
+
+/// The most stylesheets a pack may be compiling at once: its stylesheet,
+/// and one more for each `@import` or `url()` of a stylesheet within the
+/// one before.
+pub const MAX_STYLESHEET_DEPTH: usize = 16;
 
 /// A CSS syntax error, located within the CSS that was checked.
 ///
@@ -870,6 +908,8 @@ struct Builder<R> {
     visit_pass: Option<VisitPass>,
     /// The bytes of the entries read so far, unpacked.
     unpacked: u64,
+    /// The stylesheet entries being compiled, outermost first.
+    compiling: Vec<String>,
 }
 
 // On the web the asset bytes become a revocable blob Object URL. Off the web
@@ -918,6 +958,7 @@ impl<R: Read + Seek> Builder<R> {
             object_urls: Default::default(),
             visit_pass: Default::default(),
             unpacked: 0,
+            compiling: Vec::new(),
         }
     }
 
@@ -984,41 +1025,101 @@ impl<R: Read + Seek> Builder<R> {
     }
 
     fn data(&mut self, filename: &str) -> Result<Vec<u8>, Error> {
-        use Error::*;
+        if is_stylesheet(filename) {
+            Ok(self.compiled_entry(filename, false)?.into())
+        } else {
+            self.entry(filename)
+        }
+    }
 
+    /// The stylesheet entry `filename` compiled ([`Builder::compile_css`]),
+    /// Sass compiled to CSS first, `imported` when an `@import` inlines it.
+    /// One the stylesheets being compiled already include is refused
+    /// ([`Error::StylesheetCycle`]), and so is one past
+    /// [`MAX_STYLESHEET_DEPTH`] ([`Error::StylesheetsTooDeep`]).
+    fn compiled_entry(&mut self, filename: &str, imported: bool) -> Result<String, Error> {
+        if self.compiling.iter().any(|name| name == filename) {
+            let mut cycle = self.compiling.clone();
+            cycle.push(filename.to_string());
+            return Err(Error::StylesheetCycle(cycle.join(" → ")));
+        }
+        if self.compiling.len() >= MAX_STYLESHEET_DEPTH {
+            return Err(Error::StylesheetsTooDeep {
+                limit: MAX_STYLESHEET_DEPTH,
+            });
+        }
+        self.compiling.push(filename.to_string());
+        let compiled = self
+            .stylesheet_source(filename)
+            .and_then(|css_source| self.compile_css(&css_source, filename, imported));
+        self.compiling.pop();
+        compiled
+    }
+
+    /// The CSS of the stylesheet entry `filename`, its Sass compiled when
+    /// it is a Sass entry.
+    fn stylesheet_source(&mut self, filename: &str) -> Result<String, Error> {
         let bytes = self.entry(filename)?;
         let is_sass = is_sass(filename);
         #[cfg(not(feature = "sasso"))]
         if is_sass {
-            return Err(NeedsSasso(filename.to_string()));
+            return Err(Error::NeedsSasso(filename.to_string()));
         }
-        let needs_css_processing = is_sass || is_css(filename);
-
-        if needs_css_processing {
-            let css_source = String::from_utf8(bytes).map_err(NotUtf8)?;
-            #[cfg(feature = "sasso")]
-            let css_source = if is_sass {
-                sasso::compile(&css_source, &sasso::Options::default())
-                    .map_err(Error::CantParseSass)?
-            } else {
-                css_source
-            };
-            Ok(self.compile_css(&css_source, filename)?.into())
+        let css_source = String::from_utf8(bytes).map_err(Error::NotUtf8)?;
+        #[cfg(feature = "sasso")]
+        let css_source = if is_sass {
+            sasso::compile(&css_source, &sasso::Options::default()).map_err(Error::CantParseSass)?
         } else {
-            Ok(bytes)
-        }
+            css_source
+        };
+        Ok(css_source)
     }
 
-    /// `css_source` with each `url()` and `@import` that names an entry of
-    /// the pack pointing at that entry's object URL, printed minified. One
-    /// that names no entry is refused ([`Error::UnresolvedUrl`],
-    /// [`Error::UnresolvedImport`]), but for a `url()` of a `data:` URI or
-    /// of a `#fragment`, which fetch nothing.
-    fn compile_css(&mut self, css_source: &str, filename: &str) -> Result<String, Error> {
+    /// `css_source` with each `url()` that names an entry of the pack
+    /// pointing at that entry's object URL, and each `@import` replaced by
+    /// the stylesheet it names, inlined ([`Builder::inlined`]), printed
+    /// minified. A `url()` that names no entry is refused
+    /// ([`Error::UnresolvedUrl`]), but for one of a `data:` URI or of a
+    /// `#fragment`, which fetch nothing, and so is an `@import` that names
+    /// no stylesheet entry ([`Error::UnresolvedImport`]). A `@namespace`
+    /// in a stylesheet that imports, or that is `imported`, is refused
+    /// ([`Error::NamespaceWithImport`]). So the result holds no `@import`.
+    fn compile_css(
+        &mut self,
+        css_source: &str,
+        filename: &str,
+        imported: bool,
+    ) -> Result<String, Error> {
         use Error::*;
 
         let mut parsed_css =
             parse_stylesheet(css_source, filename, None).map_err(|e| CantParse(e.to_string()))?;
+
+        // The parser keeps an `@import` only where one may be, among the
+        // `@layer` statements that open the stylesheet, so those are set
+        // aside and the rest compiled as it was.
+        let mut rules = std::mem::take(&mut parsed_css.rules.0)
+            .into_iter()
+            .peekable();
+        let mut opening = Vec::new();
+        while let Some(rule) =
+            rules.next_if(|rule| matches!(rule, CssRule::LayerStatement(_) | CssRule::Import(_)))
+        {
+            opening.push(rule);
+        }
+        parsed_css.rules.0 = rules.collect();
+        let imports = opening
+            .iter()
+            .any(|rule| matches!(rule, CssRule::Import(_)));
+        if (imports || imported)
+            && parsed_css
+                .rules
+                .0
+                .iter()
+                .any(|rule| matches!(rule, CssRule::Namespace(_)))
+        {
+            return Err(NamespaceWithImport(filename.to_string()));
+        }
 
         let incoming_visit_pass = self.visit_pass;
 
@@ -1030,28 +1131,82 @@ impl<R: Read + Seek> Builder<R> {
 
         self.visit_pass = incoming_visit_pass;
 
-        let css = parsed_css
-            .to_css(PrinterOptions {
-                minify: true,
-                ..Default::default()
-            })
-            .map_err(CantSerialize)?
-            .code;
+        // Printed alone, the stylesheet prints its license comments, which
+        // go first, once.
+        let rest = std::mem::replace(&mut parsed_css.rules, CssRuleList(Vec::new()));
+        let mut css = minified(&parsed_css)?;
+        parsed_css.license_comments.clear();
+        for rule in opening {
+            match rule {
+                CssRule::Import(import) => css.push_str(&self.inlined(&import)?),
+                statement => {
+                    parsed_css.rules = CssRuleList(vec![statement]);
+                    css.push_str(&minified(&parsed_css)?);
+                }
+            }
+        }
+        parsed_css.rules = rest;
+        css.push_str(&minified(&parsed_css)?);
         let made = self.made_urls();
         output_check::reparsed(&css, filename, &made)?;
         output_check::scanned(&css, &made)?;
         Ok(css)
     }
 
-    /// The object URLs this build has made so far, and which of them are
-    /// of stylesheets, which it compiled.
+    /// The stylesheet `import` names, compiled with its own imports
+    /// inlined, in place of the `@import`, as a browser applies it: within
+    /// an `@media` rule of its media queries, an `@supports` rule of its
+    /// `supports()` condition and an `@layer` block of its layer, named or
+    /// anonymous, each only when it has one. Cascade Layers 5 says an
+    /// `@import`'s layer is declared as by an `@layer` rule within those
+    /// conditional rules, as here. A stylesheet imported more than once is
+    /// inlined once for each `@import`, as a browser applies it once for
+    /// each, and read once for each, against [`MAX_UNPACKED_BYTES`].
+    fn inlined(&mut self, import: &ImportRule) -> Result<String, Error> {
+        let url = import.url.to_string();
+        if !is_stylesheet(&url) || !self.has_entry(&url) {
+            return Err(Error::UnresolvedImport(url));
+        }
+        let compiled = self.compiled_entry(&url, true)?;
+        let mut css = String::new();
+        let mut blocks = 0;
+        if !import.media.media_queries.is_empty() {
+            css.push_str(&format!("@media {}{{", printed(&import.media)?));
+            blocks += 1;
+        }
+        if let Some(supports) = &import.supports {
+            // As lightningcss prints an @import's `supports()`, a
+            // declaration in its own parentheses and anything else in
+            // added ones.
+            let condition = printed(supports)?;
+            if matches!(supports, SupportsCondition::Declaration { .. }) {
+                css.push_str(&format!("@supports {condition}{{"));
+            } else {
+                css.push_str(&format!("@supports ({condition}){{"));
+            }
+            blocks += 1;
+        }
+        match &import.layer {
+            None => {}
+            Some(None) => {
+                css.push_str("@layer{");
+                blocks += 1;
+            }
+            Some(Some(name)) => {
+                css.push_str(&format!("@layer {}{{", printed(name)?));
+                blocks += 1;
+            }
+        }
+        css.push_str(&compiled);
+        css.push_str(&"}".repeat(blocks));
+        Ok(css)
+    }
+
+    /// The object URLs this build has made so far.
     fn made_urls(&self) -> output_check::Made {
         let mut made = output_check::Made::default();
-        for (name, v) in &self.object_urls {
+        for v in self.object_urls.values() {
             if let ObjUrlHolder::Computed(object_url) = v {
-                if is_stylesheet(name) {
-                    made.stylesheets.insert(object_url.clone());
-                }
                 made.urls.insert(object_url.clone());
             }
         }
@@ -1087,15 +1242,6 @@ impl<R: Read + Seek> Builder<R> {
         self.object_urls
             .values()
             .any(|v| matches!(v, ObjUrlHolder::Computed(object_url) if object_url == url))
-    }
-
-    /// Whether `url` is an object URL this build made of a stylesheet, so
-    /// compiled.
-    fn made_stylesheet(&self, url: &str) -> bool {
-        self.object_urls.iter().any(|(name, v)| {
-            is_stylesheet(name)
-                && matches!(v, ObjUrlHolder::Computed(object_url) if object_url == url)
-        })
     }
 
     /// Resolves the URLs of a `@property` rule's initial value, which
@@ -1176,6 +1322,27 @@ fn resolved<R: Read + Seek>(
         Error::CantFind(ZipError::FileNotFound) => unresolved(url.to_string()),
         e => e,
     })
+}
+
+/// `sheet` printed minified.
+fn minified(sheet: &StyleSheet) -> Result<String, Error> {
+    Ok(sheet
+        .to_css(PrinterOptions {
+            minify: true,
+            ..Default::default()
+        })
+        .map_err(Error::CantSerialize)?
+        .code)
+}
+
+/// `value` printed minified.
+fn printed<T: ToCss>(value: &T) -> Result<String, Error> {
+    value
+        .to_css_string(PrinterOptions {
+            minify: true,
+            ..Default::default()
+        })
+        .map_err(Error::CantSerialize)
 }
 
 impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
@@ -1280,22 +1447,20 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
         function.visit_children(self)
     }
 
-    // Need visit_rule because the url in an @import isn't visited by visit_url,
-    // nor is a `@property` rule's initial value, which a `var()` can fetch.
-    // An @import must name a stylesheet, which the compiler compiles: any
-    // other entry's object URL would hold CSS no check has read.
+    // Need visit_rule because a `@property` rule's initial value, which a
+    // `var()` can fetch, isn't visited by visit_url. An @import at the top
+    // is inlined instead ([`Builder::inlined`]), so never visited; one
+    // within a block, which lightningcss keeps as an unknown rule, is
+    // refused.
     fn visit_rule(&mut self, rule: &mut CssRule<'i>) -> Result<(), Self::Error> {
         match rule {
-            CssRule::Import(import) if !self.made_stylesheet(&import.url) => {
-                if !is_stylesheet(&import.url) {
-                    return Err(Error::UnresolvedImport(import.url.to_string()));
-                }
-                import.url = resolved(self, &import.url, Error::UnresolvedImport)?.into();
-            }
             CssRule::Property(property) => {
                 if let Some(initial_value) = &mut property.initial_value {
                     self.visit_component(initial_value)?;
                 }
+            }
+            CssRule::Unknown(unknown) if unknown.name.eq_ignore_ascii_case("import") => {
+                return Err(Error::MisplacedImport);
             }
             _ => {}
         }
@@ -1528,6 +1693,17 @@ impl AssetPack {
     ///   and each is compiled ([`Error::NotAStylesheet`],
     ///   [`Error::UnresolvedImport`]); a `data:` @import is refused too,
     ///   since its CSS would escape the compiler.
+    /// - Each `@import` is replaced by the stylesheet it names, compiled and
+    ///   inlined within `@media`, `@supports` and `@layer` rules of its
+    ///   conditions and layer, once for each `@import` of it. So the
+    ///   compiled CSS holds no `@import`: one of an object URL, `blob:` or
+    ///   `data:`, loads only where `style-src` lists that scheme. An
+    ///   `@import` within a block is refused
+    ///   ([`Error::MisplacedImport`]), and so are stylesheets that include
+    ///   each other ([`Error::StylesheetCycle`]) or nest more than
+    ///   [`MAX_STYLESHEET_DEPTH`] deep ([`Error::StylesheetsTooDeep`]), and
+    ///   a `@namespace` in a stylesheet that imports or is imported
+    ///   ([`Error::NamespaceWithImport`]).
     /// - Within an `image()`, `image-set()` or `cross-fade()`, prefixed or
     ///   not, only strings, `url()`s, image functions, gradients, `type()`,
     ///   `calc()`, `min()`, `max()`, `clamp()`, colors and plain values are
@@ -1538,16 +1714,16 @@ impl AssetPack {
     /// - Each stylesheet's compiled CSS is checked twice more, by a re-parse
     ///   and by a scan of its text, and refused if anything in it could
     ///   fetch a URL that is not an object URL of an entry, an allowed
-    ///   `data:` URI or a `#fragment`, if an `@import` in it is not of a
-    ///   stylesheet compiled, or if a function that takes images holds
-    ///   anything not listed there ([`Error::UnsafeOutput`]).
+    ///   `data:` URI or a `#fragment`, if an `@import` remains in it, or if
+    ///   a function that takes images holds anything not listed there
+    ///   ([`Error::UnsafeOutput`]).
     /// - An entry is named exactly, from the root of the zip, whichever
     ///   stylesheet names it: no query, no fragment, no `./` or `../`.
     /// - The zip may be at most [`MAX_PACK_BYTES`] ([`Error::PackTooLarge`]),
     ///   each entry it uses at most [`MAX_ENTRY_BYTES`] unpacked
     ///   ([`Error::EntryTooLarge`]), and those entries at most
-    ///   [`MAX_UNPACKED_BYTES`] unpacked all told
-    ///   ([`Error::UnpackedTooLarge`]).
+    ///   [`MAX_UNPACKED_BYTES`] unpacked all told, a stylesheet counted once
+    ///   for each `@import` of it ([`Error::UnpackedTooLarge`]).
     pub fn new<R: Read + Seek>(reader: R, top_level: &str) -> Result<Self, Error> {
         if !is_stylesheet(top_level) {
             return Err(Error::NotAStylesheet(top_level.to_string()));
@@ -1610,7 +1786,7 @@ impl AssetPack {
             });
         }
         let mut builder = Builder::<io::Empty>::new(None);
-        let data = builder.compile_css(css, filename)?;
+        let data = builder.compile_css(css, filename, false)?;
         Ok(Self {
             data,
             manifest: None,
@@ -1659,15 +1835,20 @@ mod tests {
     fn it_works() {
         // This is fragile and foolhardy, because if the match fails,
         // we won't know why.  Additionally, what I've currently baked
-        // into the test data is a single @import, but it makes sense
-        // to have an @import, a @font-family and something that uses
-        // a background and perhaps for us to look at
+        // into the test data is a single @import, which is inlined, of a
+        // sheet with a background, but it makes sense to have a
+        // @font-family too and perhaps for us to look at
         // object_urls.len().  OTOH, I wanted at least one successful
         // test just so I wouldn't totally forget about tests, so it
         // serves that purpose.
 
-        static REGEX: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(&format!("@import \"{}\";", NODE_BLOB_PATTERN)).unwrap());
+        static REGEX: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(&format!(
+                "^body\\{{background:url\\({}\\)\\}}$",
+                NODE_BLOB_PATTERN
+            ))
+            .unwrap()
+        });
 
         let zip = Cursor::new(include_bytes!("../test-data/alternate.zip"));
         let pack = AssetPack::new(zip, "alternate.css").unwrap();
@@ -2444,8 +2625,8 @@ mod tests {
     }
 
     // Native (non-browser) build: assets are embedded as base64 `data:` URIs
-    // rather than blob Object URLs, so the compiled top level rewrites its
-    // `@import` (and the nested `url()`) to self-contained data URIs.
+    // rather than blob Object URLs, so the compiled top level, its `@import`
+    // inlined, rewrites the imported `url()` to a self-contained data URI.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn embeds_assets_as_data_uris() -> Result<(), Box<dyn std::error::Error>> {
@@ -2453,8 +2634,8 @@ mod tests {
         let pack = AssetPack::new(zip, "alternate.css")?;
         let data = pack.data();
         assert!(
-            data.starts_with("@import \"data:"),
-            "expected @import rewritten to a data: URI, got: {data}"
+            data.starts_with("body{background:url(data:"),
+            "expected the imported url() rewritten to a data: URI, got: {data}"
         );
         assert!(
             data.contains(";base64,"),
@@ -2554,7 +2735,8 @@ mod tests {
     }
 
     // An asset pack's compiled CSS, here an `@import` of a zip entry alone,
-    // the entry a `data:` URI, keeps that `@import`, in the layer.
+    // which the compiler inlines, goes in the layer, the entry's url() a
+    // `data:` URI.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn wraps_an_asset_packs_css() -> Result<(), Box<dyn std::error::Error>> {
@@ -2562,10 +2744,11 @@ mod tests {
         let pack = AssetPack::new(zip, "alternate.css")?;
         let wrapped = wrap_in_layer(pack.data(), "pack")?;
         assert!(
-            wrapped.starts_with("@import \"data:") && wrapped.ends_with("\" layer(pack);"),
-            "expected the @import in the pack layer, got: {wrapped}"
+            wrapped.starts_with("@layer pack{body{background:url(data:")
+                && wrapped.ends_with(")}}"),
+            "expected the imported rule in the pack layer, got: {wrapped}"
         );
-        assert_eq!(wrapped.matches("@import").count(), 1, "{wrapped}");
+        assert!(!wrapped.contains("@import"), "{wrapped}");
         Ok(())
     }
 
@@ -2911,8 +3094,8 @@ mod tests {
     // whose stylesheet is not named as one.
     //
     // Falsification: `data` compiling only `.css`, `.scss` and `.sass` in
-    // lowercase, as before, or `visit_rule` resolving an @import of any
-    // entry, or skipping one of any object URL the build made, fails it.
+    // lowercase, as before, or `inlined` inlining an @import of any entry,
+    // fails it.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn compiles_and_imports_only_stylesheets() -> Result<(), Box<dyn std::error::Error>> {
@@ -2970,11 +3153,7 @@ mod tests {
             ])?,
             "table.css",
         )?;
-        assert!(
-            inner.data().starts_with("@import \"data:"),
-            "{}",
-            inner.data()
-        );
+        assert_eq!(inner.data(), "b{color:red}");
         Ok(())
     }
 
@@ -2983,21 +3162,20 @@ mod tests {
     // dropped comment would leave, an escaped or upper-case url(), a
     // src(), a string in an image-set() or a cross-fade(), anything within
     // one that `unlisted_in_image` does not list (a var(), an if(), an
-    // author's --f() among them), an @import of anything but a stylesheet
-    // the build compiled, and a url token after a backslash and a CR or an
-    // FF, which a browser reads as an LF. Neither refuses a string that is
+    // author's --f() among them), any @import, since the compiler inlines
+    // each, and a url token after a backslash and a CR or an FF, which a
+    // browser reads as an LF. Neither refuses a string that is
     // only text, an allowed URL, an escape that a no-break space ends,
     // which is a name character to CSS, nor the gradients, type(), calc()
     // and colors an image function may hold.
     //
     // Falsification: `scanned` not preprocessing its text, or either check
     // accepting what an image function holds unlisted, or accepting an
-    // @import of any object URL made, fails it.
+    // @import of an object URL made, fails it.
     #[test]
     fn each_output_check_refuses_alone() -> Result<(), Box<dyn std::error::Error>> {
         let made = output_check::Made {
-            urls: ["blob:made".to_string(), "blob:sheet".to_string()].into(),
-            stylesheets: ["blob:sheet".to_string()].into(),
+            urls: ["blob:made".to_string()].into(),
         };
         for css in [
             "a{background:url(\"https://e.com/x\")}",
@@ -3014,6 +3192,9 @@ mod tests {
             "a{background:url(data:image/svg+xml,x)}",
             "@import \"blob:made\";",
             "@import url(blob:made);",
+            "@import \"blob:made\";a{color:red}",
+            "@IMPORT url(blob:made) layer(x);a{color:red}",
+            "@\\69mport \"blob:made\";a{color:red}",
             "a{--x:image-set(var(--a) 1x)}",
             "a{--x:image-set(var(--zz,\"https://e.com/x.png\") 1x)}",
             "a{--x:image-set(env(zz,\"https://e.com/x.png\") 1x)}",
@@ -3051,8 +3232,6 @@ mod tests {
             "a{--x:URL(\"blob:made\");content:\"url(https://e.com/x)\"}",
             "a{background:image-set(\"blob:made\" 1x) url(#f)}",
             "a{background:url(data:image/png;base64,AAAA)}",
-            "@import \"blob:sheet\";a{color:red}",
-            "@import url(blob:sheet);a{color:red}",
             "a{--r:2x;background:image-set(\"blob:made\" 1x) var(--r)}",
             "a{--x:\\75\u{a0}rl(\"https://e.com/x\")}",
             "a{--x:image-set(\"blob:made\" type(\"image/png\") 1x,linear-gradient(red,#fff) 2x)}",
@@ -3139,6 +3318,270 @@ mod tests {
             AssetPack::new(zip, "table.css"),
             Err(Error::UnresolvedUrl(named)) if named == "https://example.com/x.png"
         ));
+        Ok(())
+    }
+
+    /// The pack of `table.css`, `table`, and the `entries` beside it,
+    /// compiled.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn importing(
+        table: &str,
+        entries: &[(&str, &[u8])],
+    ) -> Result<Result<AssetPack, Error>, Box<dyn std::error::Error>> {
+        let mut all = vec![("table.css", table.as_bytes())];
+        all.extend_from_slice(entries);
+        Ok(AssetPack::new(zip_of(&all)?, "table.css"))
+    }
+
+    // A stylesheet a pack imports is inlined where its `@import` was, so
+    // the rule it holds applies, in cascade order: after the `@layer`
+    // statements before the `@import` and before the importing sheet's
+    // own rules, its own imports inlined in turn, and once for each
+    // `@import` of it, as a browser applies it. No `@import` remains, nor
+    // any object URL of a stylesheet. Each sheet's license comments are
+    // kept once, the importing sheet's first.
+    //
+    // Falsification: `compile_css` keeping an @import, as before, or
+    // inlining the imported sheet after the importing sheet's rules, or
+    // printing its license comments with each piece, fails it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn inlines_an_imported_stylesheet() -> Result<(), Box<dyn std::error::Error>> {
+        let pack = importing(
+            "@layer base; @import \"inner.css\"; @import url(inner.css); a { color: blue }",
+            &[
+                ("inner.css", b"@import \"deeper.css\"; b { color: red }"),
+                ("deeper.css", b"c { background: url(a.png) }"),
+                ("a.png", b"png"),
+            ],
+        )??;
+        let c = format!(
+            "c{{background:url({})}}",
+            object_url_for(b"png", type_for("a.png"))?
+        );
+        assert_eq!(
+            pack.data(),
+            format!("@layer base;{c}b{{color:red}}{c}b{{color:red}}a{{color:#00f}}")
+        );
+        let licensed = importing(
+            "/*! mine */ @layer base; @import \"inner.css\"; a { color: blue }",
+            &[("inner.css", b"/*! theirs */ b { color: red }")],
+        )??;
+        assert_eq!(
+            licensed.data(),
+            "/*! mine */\n@layer base;/*! theirs */\nb{color:red}a{color:#00f}"
+        );
+        Ok(())
+    }
+
+    // An `@import`'s conditions hold on what it inlines, which goes within
+    // an `@media` rule of its media queries, an `@supports` rule of its
+    // `supports()` and an `@layer` block of its layer, named or not, in
+    // that order, as Cascade Layers 5 says an @import's layer is declared;
+    // an imported sheet's own conditions nest within its importer's. A
+    // `@namespace` after an `@import`, or in an imported sheet, is refused,
+    // since inlined it would hold beyond its sheet.
+    //
+    // Falsification: `inlined` dropping a condition, or printing a
+    // `supports()` that is not a declaration without parentheses, fails it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn keeps_an_imports_conditions() -> Result<(), Box<dyn std::error::Error>> {
+        let inner: (&str, &[u8]) = ("inner.css", b"@layer q; b { color: red }");
+        for (table, compiled) in [
+            (
+                "@import \"inner.css\" layer(theme) supports(display: grid) screen and (min-width: 10px);",
+                "@media screen and (width>=10px){@supports (display:grid){@layer theme{@layer q;b{color:red}}}}",
+            ),
+            (
+                "@import \"inner.css\" layer supports(not (display: grid)) print;",
+                "@media print{@supports (not (display:grid)){@layer{@layer q;b{color:red}}}}",
+            ),
+            (
+                "@import \"inner.css\" supports((display: grid) and (color: red));",
+                "@supports ((display:grid) and (color:red)){@layer q;b{color:red}}",
+            ),
+            (
+                "@import \"inner.css\" supports(selector(a > b));",
+                "@supports (selector(a > b)){@layer q;b{color:red}}",
+            ),
+            (
+                "@import \"inner.css\" not print, (orientation: landscape);",
+                "@media not print,(orientation:landscape){@layer q;b{color:red}}",
+            ),
+            (
+                "@import \"outer.css\" layer(a) print;",
+                "@media print{@layer a{@supports (display:grid){@layer b{@layer q;b{color:red}}}}}",
+            ),
+        ] {
+            let pack = importing(
+                table,
+                &[
+                    inner,
+                    (
+                        "outer.css",
+                        b"@import \"inner.css\" layer(b) supports(display: grid);",
+                    ),
+                ],
+            )?
+            .map_err(|e| format!("{table}: {e}"))?;
+            assert_eq!(pack.data(), compiled, "{table}");
+        }
+        for (table, inner) in [
+            (
+                "@import \"inner.css\"; @namespace svg url(http://www.w3.org/2000/svg);",
+                ("inner.css", &b"b { color: red }"[..]),
+            ),
+            (
+                "@import \"inner.css\";",
+                (
+                    "inner.css",
+                    &b"@namespace svg url(http://www.w3.org/2000/svg); b { color: red }"[..],
+                ),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    importing(table, &[inner])?,
+                    Err(Error::NamespaceWithImport(_))
+                ),
+                "{table}"
+            );
+        }
+        importing(
+            "@namespace svg url(http://www.w3.org/2000/svg); svg|a { color: red }",
+            &[],
+        )??;
+        Ok(())
+    }
+
+    // An `@import` may stand only at the top of a stylesheet: one after a
+    // rule fails to parse, and one within a block, which a browser
+    // ignores, is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_an_import_not_at_the_top() -> Result<(), Box<dyn std::error::Error>> {
+        let inner: (&str, &[u8]) = ("inner.css", b"b { color: red }");
+        assert!(matches!(
+            importing("a { color: blue } @import \"inner.css\";", &[inner])?,
+            Err(Error::CantParse(_))
+        ));
+        for table in [
+            "@media print { @import \"inner.css\"; }",
+            "a { @import \"inner.css\"; }",
+            "@layer x { @IMPORT url(inner.css); }",
+        ] {
+            assert!(
+                matches!(importing(table, &[inner])?, Err(Error::MisplacedImport)),
+                "{table}"
+            );
+        }
+        Ok(())
+    }
+
+    // Stylesheets that include each other, by `@import` or by `url()`, are
+    // refused, the cycle named, and so are stylesheets nested more than
+    // MAX_STYLESHEET_DEPTH deep.
+    //
+    // Falsification: `compiled_entry` not checking the stylesheets being
+    // compiled refuses a cycle only as too deep, and not checking the depth
+    // accepts the deeper chain.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_a_cycle_of_stylesheets() -> Result<(), Box<dyn std::error::Error>> {
+        for (table, inner, cycle) in [
+            ("@import \"table.css\";", "", "table.css → table.css"),
+            (
+                "@import \"inner.css\";",
+                "@import \"table.css\";",
+                "table.css → inner.css → table.css",
+            ),
+            (
+                "@import \"inner.css\";",
+                "a { background: url(table.css) }",
+                "table.css → inner.css → table.css",
+            ),
+        ] {
+            match importing(table, &[("inner.css", inner.as_bytes())])? {
+                Err(Error::StylesheetCycle(named)) if named == cycle => {}
+                Err(e) => return Err(format!("{table}: expected {cycle}, got {e}").into()),
+                Ok(pack) => return Err(format!("{table}: accepted as {}", pack.data()).into()),
+            }
+        }
+        let chain = |depth: usize| -> Vec<(String, Vec<u8>)> {
+            (1..depth)
+                .map(|i| {
+                    let css = if i + 1 < depth {
+                        format!("@import \"s{}.css\";", i + 1)
+                    } else {
+                        "b { color: red }".to_string()
+                    };
+                    (format!("s{i}.css"), css.into_bytes())
+                })
+                .collect()
+        };
+        for (depth, deep_enough) in [
+            (MAX_STYLESHEET_DEPTH, true),
+            (MAX_STYLESHEET_DEPTH + 1, false),
+        ] {
+            let entries = chain(depth);
+            let entries: Vec<(&str, &[u8])> = entries
+                .iter()
+                .map(|(name, css)| (name.as_str(), css.as_slice()))
+                .collect();
+            let compiled = importing("@import \"s1.css\";", &entries)?;
+            if deep_enough {
+                assert_eq!(compiled?.data(), "b{color:red}");
+            } else {
+                assert!(matches!(
+                    compiled,
+                    Err(Error::StylesheetsTooDeep { limit }) if limit == MAX_STYLESHEET_DEPTH
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // A stylesheet imported more than once is read once for each import,
+    // against MAX_UNPACKED_BYTES, so repeated imports cannot amplify the
+    // compiled CSS past it: neither one sheet imported many times, nor a
+    // chain of sheets each importing the next twice, whose copies double
+    // at each step. Imports repeated within the limit compile.
+    //
+    // Falsification: `inlined` reusing a sheet it compiled without reading
+    // it again accepts both, since the leaf compiles to 12 bytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn caps_what_repeated_imports_inline() -> Result<(), Box<dyn std::error::Error>> {
+        let leaf = format!("/*{}*/b{{color:red}}", "x".repeat(64 * 1024));
+        let many =
+            "@import \"leaf.css\";".repeat(usize::try_from(MAX_UNPACKED_BYTES)? / leaf.len() + 1);
+        assert!(matches!(
+            importing(&many, &[("leaf.css", leaf.as_bytes())])?,
+            Err(Error::UnpackedTooLarge { .. })
+        ));
+        let mut entries: Vec<(String, Vec<u8>)> = (1..15)
+            .map(|i| {
+                (
+                    format!("s{i}.css"),
+                    format!("@import \"s{0}.css\";@import \"s{0}.css\";", i + 1).into_bytes(),
+                )
+            })
+            .collect();
+        entries.push(("s15.css".to_string(), leaf.clone().into_bytes()));
+        let entries: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, css)| (name.as_str(), css.as_slice()))
+            .collect();
+        assert!(matches!(
+            importing("@import \"s1.css\";", &entries)?,
+            Err(Error::UnpackedTooLarge { .. })
+        ));
+        let pack = importing(
+            &"@import \"leaf.css\";".repeat(8),
+            &[("leaf.css", leaf.as_bytes())],
+        )??;
+        assert_eq!(pack.data(), "b{color:red}".repeat(8));
         Ok(())
     }
 
