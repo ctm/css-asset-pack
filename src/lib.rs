@@ -184,7 +184,8 @@ pub enum Error {
 
     #[error(
         "the pack's entries are more than the {limit} bytes they may be, \
-         unpacked, a stylesheet counted once for each `@import` of it"
+         unpacked, a stylesheet counted once for each `@import` of it and \
+         the CSS a Sass stylesheet compiles to counted with them"
     )]
     UnpackedTooLarge { limit: u64 },
 
@@ -221,8 +222,12 @@ pub const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 /// The most bytes the entries a pack uses may be once unpacked, all told:
 /// [`MAX_PACK_BYTES`], so a zip whose entries compress far better than any
 /// real asset (a zip bomb) is refused however small the zip is. A
-/// stylesheet is counted once for each `@import` of it, since each is
-/// inlined, so imports repeated cannot amplify the compiled CSS past it.
+/// stylesheet is counted once for each `@import` the compiler inlines, and
+/// a Sass stylesheet's CSS, once compiled, is counted too, since Sass
+/// reads a partial once however often it is loaded and a loop makes more
+/// CSS than it reads. So neither repeated imports nor Sass can amplify the
+/// compiled CSS past it. Sass is compiled whole before its CSS is counted,
+/// so the time a Sass compile takes is not bounded by this.
 pub const MAX_UNPACKED_BYTES: u64 = MAX_PACK_BYTES;
 
 /// The most stylesheets a pack may be compiling at once: its stylesheet,
@@ -1018,13 +1023,20 @@ impl<R: Read + Seek> Builder<R> {
         if size > MAX_ENTRY_BYTES {
             return Err(too_large());
         }
+        self.count_unpacked(size)?;
+        Ok(bytes)
+    }
+
+    /// Counts `size` more bytes against [`MAX_UNPACKED_BYTES`], refused
+    /// ([`Error::UnpackedTooLarge`]) when that brings the count past it.
+    fn count_unpacked(&mut self, size: u64) -> Result<(), Error> {
         self.unpacked = self.unpacked.saturating_add(size);
         if self.unpacked > MAX_UNPACKED_BYTES {
-            return Err(UnpackedTooLarge {
+            return Err(Error::UnpackedTooLarge {
                 limit: MAX_UNPACKED_BYTES,
             });
         }
-        Ok(bytes)
+        Ok(())
     }
 
     fn data(&mut self, filename: &str) -> Result<Vec<u8>, Error> {
@@ -1061,7 +1073,12 @@ impl<R: Read + Seek> Builder<R> {
 
     /// The CSS of the stylesheet entry `filename`, its Sass compiled when
     /// it is a Sass entry, which may load the pack's other Sass and CSS
-    /// entries and nothing else ([`sass_import::PackImporter`]).
+    /// entries and nothing else ([`sass_import::PackImporter`]). The CSS a
+    /// Sass compile makes is counted against [`MAX_UNPACKED_BYTES`] as the
+    /// entries read are, since it can be far more than they are: sasso
+    /// reads a partial once however often it is loaded, and a loop makes
+    /// as much CSS as it repeats. sasso has no way to stop a compile
+    /// early, so this refuses such CSS only once it is made.
     fn stylesheet_source(&mut self, filename: &str) -> Result<String, Error> {
         let bytes = self.entry(filename)?;
         let is_sass = is_sass(filename);
@@ -1080,7 +1097,9 @@ impl<R: Read + Seek> Builder<R> {
             if let Some(failure) = importer.into_failure() {
                 return Err(failure);
             }
-            compiled.map_err(Error::CantParseSass)?
+            let compiled = compiled.map_err(Error::CantParseSass)?;
+            self.count_unpacked(u64::try_from(compiled.len()).unwrap_or(u64::MAX))?;
+            compiled
         } else {
             css_source
         };
@@ -1754,7 +1773,10 @@ impl AssetPack {
     ///   each entry it uses at most [`MAX_ENTRY_BYTES`] unpacked
     ///   ([`Error::EntryTooLarge`]), and those entries at most
     ///   [`MAX_UNPACKED_BYTES`] unpacked all told, a stylesheet counted once
-    ///   for each `@import` of it ([`Error::UnpackedTooLarge`]).
+    ///   for each `@import` the compiler inlines and the CSS each Sass
+    ///   compile makes counted with them ([`Error::UnpackedTooLarge`]).
+    ///   Sass is compiled whole before its CSS is counted, so a short Sass
+    ///   loop that makes too much CSS is refused only once it has run.
     pub fn new<R: Read + Seek>(reader: R, top_level: &str) -> Result<Self, Error> {
         if !is_stylesheet(top_level) {
             return Err(Error::NotAStylesheet(top_level.to_string()));
@@ -3847,6 +3869,57 @@ mod tests {
             "{:?}",
             result.map(|pack| pack.data().to_string())
         );
+        Ok(())
+    }
+
+    // The CSS a Sass compile makes is counted against MAX_UNPACKED_BYTES
+    // with the entries read, since it can be far more than they are: a
+    // short loop, a partial sasso reads once however often it is
+    // `@import`-ed, and a chain of partials each `@import`-ing the next
+    // twice, whose copies double at each step, are each refused, each
+    // reading little but making more than the limit. Falsification:
+    // `stylesheet_source` not counting the CSS it compiles accepts all
+    // three.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn caps_the_css_a_sass_compile_makes() -> Result<(), Box<dyn std::error::Error>> {
+        let limit = usize::try_from(MAX_UNPACKED_BYTES)?;
+        let line = "x".repeat(1024);
+        let looped = format!(
+            "@for $i from 1 through {} {{ .a#{{$i}} {{ content: \"{line}\"; }} }}\n",
+            limit / line.len() + 1
+        );
+        let leaf = format!("/* {} */\n", "x".repeat(limit / 8));
+        let repeated = "@import \"leaf\";\n".repeat(9);
+        let mut chain: Vec<(String, Vec<u8>)> = (1..4)
+            .map(|i| {
+                (
+                    format!("_s{i}.scss"),
+                    format!("@import \"s{0}\";\n@import \"s{0}\";\n", i + 1).into_bytes(),
+                )
+            })
+            .collect();
+        chain.push(("_s4.scss".to_string(), leaf.clone().into_bytes()));
+        chain.push(("table.scss".to_string(), b"@import \"s1\";\n".to_vec()));
+        let chain: Vec<(&str, &[u8])> = chain
+            .iter()
+            .map(|(name, sass)| (name.as_str(), sass.as_slice()))
+            .collect();
+        for entries in [
+            vec![("table.scss", looped.as_bytes())],
+            vec![
+                ("table.scss", repeated.as_bytes()),
+                ("_leaf.scss", leaf.as_bytes()),
+            ],
+            chain,
+        ] {
+            let result = AssetPack::new(zip_of(&entries)?, "table.scss");
+            assert!(
+                matches!(result, Err(Error::UnpackedTooLarge { .. })),
+                "{:?}",
+                result.map(|pack| pack.data().len())
+            );
+        }
         Ok(())
     }
 
