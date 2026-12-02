@@ -30,7 +30,7 @@ use {
         visitor::{Visit, VisitTypes, Visitor},
     },
     std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         io::{self, Read, Seek, SeekFrom},
         string::FromUtf8Error,
         sync::{Arc, RwLock},
@@ -38,6 +38,8 @@ use {
     thiserror::Error as ThisError,
     zip::{ZipArchive, result::ZipError},
 };
+
+mod output_check;
 
 // This is needed because the url in an @import isn't visited during a url
 // visit, but if we try to visit Urls and Rules at the same time, then Urls
@@ -105,6 +107,25 @@ pub enum Error {
          an entry of the pack"
     )]
     UnresolvedImport(String),
+
+    #[error(
+        "`{0}(…)` holds something other than one string, so it names no \
+         entry of the pack"
+    )]
+    BadUrlFunction(String),
+
+    #[error(
+        "a comment, `/*{0}*/`, inside a value lightningcss keeps as written; \
+         the compiled CSS drops it and can join the tokens either side of it"
+    )]
+    CommentInValue(String),
+
+    #[error(
+        "the compiled CSS would fetch `{value}` (found by the {check}), which \
+         is neither an object URL of the pack's own entries nor an allowed \
+         `data:` URI"
+    )]
+    UnsafeOutput { check: &'static str, value: String },
 
     #[error("the pack is {size} bytes, more than the {limit} a pack may be")]
     PackTooLarge { size: u64, limit: u64 },
@@ -945,13 +966,28 @@ impl<R: Read + Seek> Builder<R> {
 
         self.visit_pass = incoming_visit_pass;
 
-        Ok(parsed_css
+        let css = parsed_css
             .to_css(PrinterOptions {
                 minify: true,
                 ..Default::default()
             })
             .map_err(CantSerialize)?
-            .code)
+            .code;
+        let made = self.made_urls();
+        output_check::reparsed(&css, filename, &made)?;
+        output_check::scanned(&css, &made)?;
+        Ok(css)
+    }
+
+    /// The object URLs this build has made so far.
+    fn made_urls(&self) -> HashSet<String> {
+        self.object_urls
+            .values()
+            .filter_map(|v| match v {
+                ObjUrlHolder::Computed(object_url) => Some(object_url.clone()),
+                ObjUrlHolder::Computing => None,
+            })
+            .collect()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -989,17 +1025,26 @@ impl<R: Read + Seek> Builder<R> {
     /// lightningcss's visitor does not visit, as the URL pass would.
     fn visit_component<'i>(&mut self, component: &mut ParsedComponent<'i>) -> Result<(), Error> {
         let incoming_visit_pass = self.visit_pass.replace(VisitPass::Urls);
-        let result = match component {
-            ParsedComponent::Url(url) => self.visit_url(url),
-            ParsedComponent::Image(image) => self.visit_image(image),
-            ParsedComponent::Repeated { components, .. } => components
-                .iter_mut()
-                .try_for_each(|component| self.visit_component(component)),
-            ParsedComponent::TokenList(tokens) => tokens.visit(self),
-            _ => Ok(()),
-        };
+        let result = visit_component(self, component);
         self.visit_pass = incoming_visit_pass;
         result
+    }
+}
+
+/// Visits the URLs of a `@property` rule's initial value with `visitor`,
+/// which lightningcss's visitor does not reach.
+fn visit_component<'i, V: Visitor<'i, Error = Error>>(
+    visitor: &mut V,
+    component: &mut ParsedComponent<'i>,
+) -> Result<(), Error> {
+    match component {
+        ParsedComponent::Url(url) => visitor.visit_url(url),
+        ParsedComponent::Image(image) => visitor.visit_image(image),
+        ParsedComponent::Repeated { components, .. } => components
+            .iter_mut()
+            .try_for_each(|component| visit_component(visitor, component)),
+        ParsedComponent::TokenList(tokens) => tokens.visit(visitor),
+        _ => Ok(()),
     }
 }
 
@@ -1061,11 +1106,12 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
 
     // The URL pass visits images and functions too, for the URLs lightningcss
     // keeps where `visit_url` cannot reach them (`visit_image`,
-    // `visit_function`).
+    // `visit_function`), and tokens, for the comments among them
+    // (`visit_token`).
     fn visit_types(&self) -> VisitTypes {
         match &self.visit_pass {
             None => unreachable!(),
-            Some(VisitPass::Urls) => visit_types!(URLS | IMAGES | FUNCTIONS),
+            Some(VisitPass::Urls) => visit_types!(URLS | IMAGES | FUNCTIONS | TOKENS),
             Some(VisitPass::Rules) => visit_types!(RULES),
         }
     }
@@ -1075,6 +1121,16 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
             url.url = resolved(self, &url.url, Error::UnresolvedUrl)?.into();
         }
         Ok(())
+    }
+
+    // A comment in a token list prints as nothing when minified, not even a
+    // space, so `ur/**/l("…")`, an ident and a function to lightningcss,
+    // would print as one `url("…")`. Such a comment is refused.
+    fn visit_token(&mut self, token: &mut TokenOrValue<'i>) -> Result<(), Self::Error> {
+        if let TokenOrValue::Token(Token::Comment(comment)) = token {
+            return Err(Error::CommentInValue(comment.to_string()));
+        }
+        token.visit_children(self)
     }
 
     // lightningcss's visitor does not descend into an `image-set()`'s
@@ -1114,10 +1170,7 @@ impl<'i, R: Read + Seek> Visitor<'i> for Builder<R> {
                     }
                 }
                 _ => {
-                    return Err(Error::UnresolvedUrl(format!(
-                        "{}(…), whose argument is not one string",
-                        function.name.as_ref()
-                    )));
+                    return Err(Error::BadUrlFunction(function.name.to_string()));
                 }
             }
             return Ok(());
@@ -1222,6 +1275,12 @@ impl AssetPack {
     /// - An `@import` must name an entry of the zip; a `data:` one is
     ///   refused too, since its CSS would escape the compiler
     ///   ([`Error::UnresolvedImport`]).
+    /// - A comment inside a value lightningcss keeps as written is refused
+    ///   ([`Error::CommentInValue`]), since the minified output drops it.
+    /// - Each stylesheet's compiled CSS is checked twice more, by a re-parse
+    ///   and by a scan of its text, and refused if anything in it could
+    ///   fetch a URL that is not an object URL of an entry, an allowed
+    ///   `data:` URI or a `#fragment` ([`Error::UnsafeOutput`]).
     /// - An entry is named exactly, from the root of the zip, whichever
     ///   stylesheet names it: no query, no fragment, no `./` or `../`.
     /// - The zip may be at most [`MAX_PACK_BYTES`] ([`Error::PackTooLarge`]),
@@ -1857,6 +1916,45 @@ mod tests {
         Ok(())
     }
 
+    // The packs this crate's callers ship or test with compile under every
+    // check, the checks on the compiled CSS included, which must not refuse
+    // the compiler's own output: mb2's built-in WYWAE pack, ui_capture's
+    // mini pack and the six skins of the Tauri demo.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn compiles_the_packs_of_the_tree_it_is_vendored_in() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let wywae = format!("{root}/fixtures/packs/wywae");
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&wywae)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).ok_or("a name")?;
+            entries.push((name.to_string(), std::fs::read(&path)?));
+        }
+        let entries: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        AssetPack::new(zip_of(&entries)?, "table.scss")?;
+
+        let mini = std::fs::read(format!("{root}/ui_capture/test-data/mini-pack.zip"))?;
+        AssetPack::new(Cursor::new(mini), "table.scss")?;
+
+        let skins = concat!(env!("CARGO_MANIFEST_DIR"), "/skinnable-tauri-demo/skins");
+        let mut compiled = 0;
+        for entry in std::fs::read_dir(skins)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "zip") {
+                AssetPack::new(Cursor::new(std::fs::read(&path)?), "styles.css")
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                compiled += 1;
+            }
+        }
+        assert_eq!(compiled, 6);
+        Ok(())
+    }
+
     // Native (non-browser) build: assets are embedded as base64 `data:` URIs
     // rather than blob Object URLs, so the compiled top level rewrites its
     // `@import` (and the nested `url()`) to self-contained data URIs.
@@ -2104,8 +2202,7 @@ mod tests {
             "a { --x: src(var(--y)) }",
         ] {
             match pack_of(css)? {
-                Err(Error::UnresolvedUrl(named))
-                    if named.ends_with("(…), whose argument is not one string") => {}
+                Err(Error::BadUrlFunction(_)) => {}
                 Err(e) => return Err(format!("{css}: expected the shape refused, got {e}").into()),
                 Ok(pack) => return Err(format!("{css}: accepted as {}", pack.data()).into()),
             }
@@ -2152,6 +2249,118 @@ mod tests {
             pack_of(&css)??;
             pack_of(&format!("a {{ --x: Url(\"data:{media_type},x\") }}"))??;
         }
+        Ok(())
+    }
+
+    // Every payload both Judges of mb2's re2vv.371 found the compiler
+    // accepting, each with an external URL, is refused through the public
+    // API: a url() in another case or escaped, a src(), and a comment that
+    // splits a function's name, which the minified output used to join
+    // into a `url(`.
+    //
+    // Falsification: none of the three checks alone keeps this green when
+    // the other two are off (re2vv.371-coder.md, "Redesign").
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_every_judged_payload() -> Result<(), Box<dyn std::error::Error>> {
+        for css in JUDGED_PAYLOADS {
+            if let Ok(pack) = pack_of(css)? {
+                return Err(format!("{css}: accepted as {}", pack.data()).into());
+            }
+            if let Ok(pack) = AssetPack::from_css(css, "style.css") {
+                return Err(format!("{css}: accepted bare as {}", pack.data()).into());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    const JUDGED_PAYLOADS: &[&str] = &[
+        "a { --x: URL(\"https://e.com/x\"); background: var(--x) }",
+        "a { --x: Url('https://e.com/x') }",
+        "a { --x: u\\52L(\"https://e.com/x\") }",
+        "a { background: URL(\"https://e.com/x\") var(--y) }",
+        "a { foo-unknown: URL(\"https://e.com/x\") }",
+        "a { --x: image-set(URL(\"https://e.com/x\") 1x) }",
+        "@property --p { syntax: \"*\"; inherits: false; initial-value: URL(\"https://e.com/x\") }",
+        "@function --f() { result: URL(\"https://e.com/x\"); }",
+        "@foo { a { --x: URL(\"https://e.com/x\") } }",
+        "a { background-image: src(\"https://e.com/x\") }",
+        "a { --x: src(\"https://e.com/x\") }",
+        "a { background: ur/**/l(\"https://e.com/x\") }",
+        "a { background-image: ur/**/l(\"https://e.com/x\") }",
+        "a { --x: url/**/(\"https://e.com/x\") }",
+        "a { --x: URL/**/(\"https://e.com/x\") }",
+        "a { --x: u/**/rl(\"https://e.com/x\") }",
+        "a { --x: ur/**/l(https://e.com/x) }",
+        "a { --x: \\75 r/**/l(\"https://e.com/x\") }",
+        "a { --x: s/**/rc(\"https://e.com/x\") }",
+        "a { --x: image/**/-set(\"https://e.com/x\" 1x) }",
+        "a { --x: var(--y, ur/**/l(\"https://e.com/x\")) }",
+        "a { foo-unknown: url/**/(\"https://e.com/x\") }",
+        "a { background: var(--a) url/**/(\"https://e.com/x\") }",
+        "@foo ur/**/l(\"https://e.com/x\");",
+        "@foo { a { --x: ur/**/l(\"https://e.com/x\") } }",
+        "@property --p { syntax: \"*\"; inherits: false; initial-value: ur/**/l(\"https://e.com/x\") }",
+        "@font-face { font-family: x; src: ur/**/l(\"https://e.com/x\") }",
+    ];
+
+    // Each check on the compiled CSS refuses, alone, what printing can
+    // join into a fetch, so neither leans on the URL pass: the text a
+    // dropped comment would leave, an escaped or upper-case url(), a
+    // src(), a string in an image-set() or a cross-fade() and an @import.
+    // Neither refuses a string that is only text, nor an allowed URL.
+    #[test]
+    fn each_output_check_refuses_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let made: std::collections::HashSet<String> = ["blob:made".to_string()].into();
+        for css in [
+            "a{background:url(\"https://e.com/x\")}",
+            "a{background:url(https://e.com/x)}",
+            "a{--x:URL(\"https://e.com/x\")}",
+            "a{--x:\\75 rl(\"https://e.com/x\")}",
+            "a{--x:src(\"https://e.com/x\")}",
+            "a{--x:image-set(\"https://e.com/x\" 1x)}",
+            "a{--x:-webkit-image-set(\"https://e.com/x\" 1x)}",
+            "a{--x:cross-fade(\"https://e.com/x\",red)}",
+            "a{--x:URL(\"blob:made\" \"https://e.com/x\")}",
+            "@import \"https://e.com/x\";",
+            "@import url(https://e.com/x);",
+            "a{background:url(data:image/svg+xml,x)}",
+        ] {
+            assert!(
+                output_check::reparsed(css, "t.css", &made).is_err(),
+                "re-parse accepted {css}"
+            );
+            assert!(
+                output_check::scanned(css, &made).is_err(),
+                "scan accepted {css}"
+            );
+        }
+        assert!(output_check::scanned("a{--x:ur/**/l(\"https://e.com/x\")}", &made).is_err());
+        for css in [
+            "a{background:url(blob:made)}",
+            "a{--x:URL(\"blob:made\");content:\"url(https://e.com/x)\"}",
+            "a{background:image-set(\"blob:made\" 1x) url(#f)}",
+            "a{background:url(data:image/png;base64,AAAA)}",
+            "@import \"blob:made\";a{color:red}",
+            "@supports (anchor-name:--x){a{anchor-name:--x;top:calc(anchor(--x bottom,0px) + 10px)}}",
+        ] {
+            output_check::reparsed(css, "t.css", &made)?;
+            output_check::scanned(css, &made)?;
+        }
+        Ok(())
+    }
+
+    // A comment in a value lightningcss keeps as written is refused, since
+    // the minified output drops it with nothing in its place.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refuses_a_comment_in_a_kept_value() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(matches!(
+            pack_of("a { --x: 1px /* note */ }")?,
+            Err(Error::CommentInValue(comment)) if comment == " note "
+        ));
+        pack_of("/* a note */ a { color: red; /* another */ }")??;
         Ok(())
     }
 
