@@ -1072,13 +1072,15 @@ impl<R: Read + Seek> Builder<R> {
     }
 
     /// The CSS of the stylesheet entry `filename`, its Sass compiled when
-    /// it is a Sass entry, which may load the pack's other Sass and CSS
-    /// entries and nothing else ([`sass_import::PackImporter`]). The CSS a
-    /// Sass compile makes is counted against [`MAX_UNPACKED_BYTES`] as the
-    /// entries read are, since it can be far more than they are: sasso
-    /// reads a partial once however often it is loaded, and a loop makes
-    /// as much CSS as it repeats. sasso has no way to stop a compile
-    /// early, so this refuses such CSS only once it is made.
+    /// it is a Sass entry, read as the indented syntax when its name ends
+    /// in `.sass` and as SCSS when it ends in `.scss`. That Sass may load
+    /// the pack's other Sass and CSS entries and nothing else
+    /// ([`sass_import::PackImporter`]). The CSS a Sass compile makes is
+    /// counted against [`MAX_UNPACKED_BYTES`] as the entries read are,
+    /// since it can be far more than they are: sasso reads a partial once
+    /// however often it is loaded, and a loop makes as much CSS as it
+    /// repeats. sasso has no way to stop a compile early, so this refuses
+    /// such CSS only once it is made.
     fn stylesheet_source(&mut self, filename: &str) -> Result<String, Error> {
         let bytes = self.entry(filename)?;
         let is_sass = is_sass(filename);
@@ -1090,9 +1092,16 @@ impl<R: Read + Seek> Builder<R> {
         #[cfg(feature = "sasso")]
         let css_source = if is_sass {
             let importer = sass_import::PackImporter::new(self, filename);
+            let syntax = if has_suffix(filename, ".sass") {
+                sasso::Syntax::Sass
+            } else {
+                sasso::Syntax::Scss
+            };
             let compiled = sasso::compile(
                 &css_source,
-                &sasso::Options::default().with_importer(&importer),
+                &sasso::Options::default()
+                    .with_syntax(syntax)
+                    .with_importer(&importer),
             );
             if let Some(failure) = importer.into_failure() {
                 return Err(failure);
@@ -3833,6 +3842,43 @@ mod tests {
             assert!(data.contains(wanted), "expected {wanted} in {data}");
         }
         assert!(!data.contains("static/a.png"), "{data}");
+        Ok(())
+    }
+
+    // A `.sass` entry, as the pack's stylesheet or `@import`-ed by a CSS
+    // one, is read as the indented syntax and a `.scss` entry as SCSS.
+    // Falsification: compiling every Sass entry as SCSS, as before, refuses
+    // the `.sass` ones ("top-level declarations aren't allowed"); compiling
+    // every one as the indented syntax refuses the `.scss` one.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_sass_entry_is_read_by_its_syntax() -> Result<(), Box<dyn std::error::Error>> {
+        let indented = &b"$ink: #123456\n.a\n  color: $ink\n  .b\n    color: blue\n"[..];
+        let scss = &b"$ink: #654321;\n.c { color: $ink; .d { color: red; } }\n"[..];
+        let pack = AssetPack::new(zip_of(&[("table.sass", indented)])?, "table.sass")?;
+        let data = pack.data();
+        for wanted in [".a{color:#123456}", ".a .b{color:#00f}"] {
+            assert!(data.contains(wanted), "expected {wanted} in {data}");
+        }
+        let pack = AssetPack::new(zip_of(&[("table.scss", scss)])?, "table.scss")?;
+        let data = pack.data();
+        for wanted in [".c{color:#654321}", ".c .d{color:red}"] {
+            assert!(data.contains(wanted), "expected {wanted} in {data}");
+        }
+        let pack = AssetPack::new(
+            zip_of(&[
+                (
+                    "table.css",
+                    b"@import \"part.sass\";\n.e { color: green; }\n",
+                ),
+                ("part.sass", indented),
+            ])?,
+            "table.css",
+        )?;
+        let data = pack.data();
+        for wanted in [".a{color:#123456}", ".e{color:green}"] {
+            assert!(data.contains(wanted), "expected {wanted} in {data}");
+        }
         Ok(())
     }
 
