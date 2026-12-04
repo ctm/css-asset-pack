@@ -540,6 +540,88 @@ fn is_shadow_none(name: &str, tokens: &TokenList) -> bool {
         && lone_ident(tokens).is_some_and(|ident| ident.eq_ignore_ascii_case("none"))
 }
 
+/// The keywords of `image-rendering` (CSS Images 3), of which this
+/// lightningcss parses only `auto`. Keep this sorted.
+const IMAGE_RENDERING_KEYWORDS: [&str; 5] =
+    ["auto", "crisp-edges", "high-quality", "pixelated", "smooth"];
+
+/// Whether `tokens` are one of `image-rendering`'s keywords and nothing else.
+fn is_image_rendering_keyword(name: &str, tokens: &TokenList) -> bool {
+    name == "image-rendering"
+        && lone_ident(tokens).is_some_and(|ident| is_one_of(ident, &IMAGE_RENDERING_KEYWORDS))
+}
+
+/// The fill rules a `path()` may open with. Keep this sorted.
+const FILL_RULES: [&str; 2] = ["evenodd", "nonzero"];
+
+/// The geometry boxes (CSS Masking 1) a `clip-path` may give beside its
+/// shape. Keep this sorted.
+const GEOMETRY_BOXES: [&str; 7] = [
+    "border-box",
+    "content-box",
+    "fill-box",
+    "margin-box",
+    "padding-box",
+    "stroke-box",
+    "view-box",
+];
+
+/// Whether `ident` is one of `keywords`, in any case.
+fn is_one_of(ident: &str, keywords: &[&str]) -> bool {
+    keywords
+        .iter()
+        .any(|keyword| ident.eq_ignore_ascii_case(keyword))
+}
+
+/// The tokens of `tokens` that are not whitespace. A comment is kept, so it
+/// matches no shape.
+fn significant<'a, 'i>(tokens: &'a TokenList<'i>) -> Vec<&'a TokenOrValue<'i>> {
+    tokens
+        .0
+        .iter()
+        .filter(|token| !token.is_whitespace())
+        .collect()
+}
+
+/// Whether `tokens` are the value of `clip-path` and are the `path()` this
+/// lightningcss has no parser for, whole: one [`is_path`] function, with one
+/// geometry box before or after it or with none, and nothing else. The value
+/// is matched token by token, so no `url()`, `var()`, other function or
+/// further token is anywhere in what this accepts.
+fn is_clip_path_path(name: &str, tokens: &TokenList) -> bool {
+    let is_box = |ident: &str| is_one_of(ident, &GEOMETRY_BOXES);
+
+    name == "clip-path"
+        && match significant(tokens).as_slice() {
+            [TokenOrValue::Function(path)] => is_path(path),
+            [
+                TokenOrValue::Function(path),
+                TokenOrValue::Token(Token::Ident(ident)),
+            ]
+            | [
+                TokenOrValue::Token(Token::Ident(ident)),
+                TokenOrValue::Function(path),
+            ] => is_path(path) && is_box(ident),
+            _ => false,
+        }
+}
+
+/// Whether `function` is a `path()` as CSS Shapes writes it: a string,
+/// which is the SVG path data, alone or after a fill rule and a comma. The
+/// path data itself is not read.
+fn is_path(function: &Function) -> bool {
+    function.name.eq_ignore_ascii_case("path")
+        && match significant(&function.arguments).as_slice() {
+            [TokenOrValue::Token(Token::String(_))] => true,
+            [
+                TokenOrValue::Token(Token::Ident(rule)),
+                TokenOrValue::Token(Token::Comma),
+                TokenOrValue::Token(Token::String(_)),
+            ] => is_one_of(rule, &FILL_RULES),
+            _ => false,
+        }
+}
+
 /// Where `rule` starts, for the rule kinds that carry a location. The kinds
 /// that do not are reported at the last location seen, which for a nested rule
 /// is the rule enclosing it.
@@ -626,6 +708,8 @@ impl DeclarationCheck<'_> {
                 if contains_var_or_env(&unparsed.value)
                     || is_css_wide_keyword(&unparsed.value)
                     || is_shadow_none(name, &unparsed.value)
+                    || is_image_rendering_keyword(name, &unparsed.value)
+                    || is_clip_path_path(name, &unparsed.value)
                     || is_inset_with_anchor(name, &unparsed.value)
                 {
                     return Ok(());
@@ -789,7 +873,11 @@ impl<'i> Visitor<'i> for DeclarationCheck<'_> {
 /// `text-shadow`/`box-shadow`, and an inset property's value calling
 /// `anchor()` are valid CSS lightningcss nonetheless leaves unparsed, so they
 /// are exempt; the real properties it does not know are listed in
-/// [`KNOWN_UNLISTED_PROPERTIES`].
+/// [`KNOWN_UNLISTED_PROPERTIES`]. Two values its parsers lack are exempt
+/// too, each matched whole, token by token, so that a typo in one is still
+/// reported: `image-rendering`'s keywords, and a `clip-path` that is one
+/// `path()` of a string, after a fill rule or not, with a geometry box
+/// beside it or not. The path data in that string is not read.
 ///
 /// The blocks of `@counter-style`, `@page` and `@viewport` hold descriptors
 /// rather than properties, and lightningcss parses none of them, so an unknown
@@ -2011,8 +2099,10 @@ mod tests {
     // What the declaration check does and does not report, declaration by
     // declaration: `None` expects the CSS to pass, `Some` the exact message.
     // A value lightningcss cannot parse is a typo unless a `var()`/`env()`
-    // reference, a CSS-wide keyword, a shadow `none`, or an inset property's
-    // `anchor()` explains it, and an unknown property name is a typo unless
+    // reference, a CSS-wide keyword, a shadow `none`, an inset property's
+    // `anchor()`, or one of the two shapes a picture's value is exempt by
+    // (`checks_the_properties_a_picture_is_styled_with`) explains it, and an
+    // unknown property name is a typo unless
     // KNOWN_UNLISTED_PROPERTIES lists it — `touch-action` and `anchor-name` are
     // listed, while `text-wrap` is real CSS this lightningcss lacks, and is
     // reported until someone adds it there. An unterminated block is closed at
@@ -2090,8 +2180,9 @@ mod tests {
     // the declaration to pass, `Some` the exact message. A name this
     // lightningcss does not know is refused as unknown unless
     // KNOWN_UNLISTED_PROPERTIES lists it. A name it knows, with a value its
-    // parser lacks, is refused as unparseable, which the list cannot change:
-    // of `image-rendering`'s values it parses only `auto`, and `clip-path`
+    // parser lacks, is refused as unparseable, which the list cannot change,
+    // so the two such values here are exempt by their shape: of
+    // `image-rendering`'s keywords it parses only `auto`, and `clip-path`
     // has no `path()`. A `var()`, an `env()` or a lone CSS-wide keyword
     // explains any value, those two properties' included. lightningcss has a
     // parser for `-webkit-mask-composite` that no name reaches, so the name
@@ -2099,8 +2190,6 @@ mod tests {
     #[test]
     fn checks_the_properties_a_picture_is_styled_with() -> Result<(), Box<dyn std::error::Error>> {
         let unknown = |name: &str| Some(UNKNOWN_COLR.replace("colr", name));
-        let unparseable =
-            |name: &str, value: &str| Some(format!("unparseable value for `{name}`: `{value}`"));
         for (declaration, expected) in [
             ("object-fit: cover", None),
             ("object-fit: scale-down", None),
@@ -2111,38 +2200,14 @@ mod tests {
             ("clip-path: inset(0 round 8px)", None),
             ("clip-path: polygon(0 0, 100% 0, 50% 100%)", None),
             ("clip-path: url(#c)", None),
-            (
-                "clip-path: path('M0 0 L10 10 Z')",
-                unparseable("clip-path", "path(\"M0 0 L10 10 Z\")"),
-            ),
-            (
-                "clip-path: path(evenodd, 'M0 0 L10 10 Z')",
-                unparseable("clip-path", "path(evenodd, \"M0 0 L10 10 Z\")"),
-            ),
-            (
-                "clip-path: path(nonzero,\"M0 0\")",
-                unparseable("clip-path", "path(nonzero,\"M0 0\")"),
-            ),
-            (
-                "clip-path: path('M0 0') border-box",
-                unparseable("clip-path", "path(\"M0 0\") border-box"),
-            ),
-            (
-                "clip-path: view-box path('M0 0')",
-                unparseable("clip-path", "view-box path(\"M0 0\")"),
-            ),
-            (
-                "clip-path: PATH(EvenOdd, 'M0 0')Fill-Box",
-                unparseable("clip-path", "PATH(EvenOdd, \"M0 0\")Fill-Box"),
-            ),
-            (
-                "clip-path: path('M0 0') !important",
-                unparseable("clip-path", "path(\"M0 0\")"),
-            ),
-            (
-                "-webkit-clip-path: path('M0 0')",
-                unparseable("clip-path", "path(\"M0 0\")"),
-            ),
+            ("clip-path: path('M0 0 L10 10 Z')", None),
+            ("clip-path: path(evenodd, 'M0 0 L10 10 Z')", None),
+            ("clip-path: path(nonzero,\"M0 0\")", None),
+            ("clip-path: path('M0 0') border-box", None),
+            ("clip-path: view-box path('M0 0')", None),
+            ("clip-path: PATH(EvenOdd, 'M0 0')Fill-Box", None),
+            ("clip-path: path('M0 0') !important", None),
+            ("-webkit-clip-path: path('M0 0')", None),
             ("clip-path: revert", None),
             ("clip-path: path(var(--d))", None),
             ("clip-path: path(env(d))", None),
@@ -2180,30 +2245,12 @@ mod tests {
                 None,
             ),
             ("image-rendering: auto", None),
-            (
-                "image-rendering: pixelated",
-                unparseable("image-rendering", "pixelated"),
-            ),
-            (
-                "image-rendering: crisp-edges",
-                unparseable("image-rendering", "crisp-edges"),
-            ),
-            (
-                "image-rendering: smooth",
-                unparseable("image-rendering", "smooth"),
-            ),
-            (
-                "image-rendering: high-quality",
-                unparseable("image-rendering", "high-quality"),
-            ),
-            (
-                "image-rendering: PIXELATED",
-                unparseable("image-rendering", "PIXELATED"),
-            ),
-            (
-                "image-rendering: pixelated !important",
-                unparseable("image-rendering", "pixelated"),
-            ),
+            ("image-rendering: pixelated", None),
+            ("image-rendering: crisp-edges", None),
+            ("image-rendering: smooth", None),
+            ("image-rendering: high-quality", None),
+            ("image-rendering: PIXELATED", None),
+            ("image-rendering: pixelated !important", None),
             ("image-rendering: inherit", None),
             ("image-rendering: var(--r)", None),
             (
@@ -2421,18 +2468,18 @@ mod tests {
     // CSS closes what is open at the end of input, so a `path()` left open
     // there, or its string, is the value it would be if closed, and is
     // checked as that value: the open string takes the rule's `}` with it.
+    // Both pass, as `a { color: red` does, and a value that is no `path()`
+    // when closed is still refused.
     #[test]
     fn checks_a_path_the_end_of_input_closes() -> Result<(), Box<dyn std::error::Error>> {
-        for (css, value) in [
-            ("a { clip-path: path('M0 0'", "path(\"M0 0\")"),
-            ("a { clip-path: path('M0 0 }", "path(\"M0 0 }\")"),
-        ] {
-            let expected = format!("unparseable value for `clip-path`: `{value}`");
-            match check_css(css, "table.css") {
-                Err(error) if error.message == expected => {}
-                got => return Err(format!("{css}: expected {expected:?}, got {got:?}").into()),
-            }
-        }
+        check_css("a { clip-path: path('M0 0'", "table.css")?;
+        check_css("a { clip-path: path('M0 0 }", "table.css")?;
+
+        let error = check_css("a { clip-path: path('M0 0', 'M1 1", "table.css").unwrap_err();
+        assert_eq!(
+            "unparseable value for `clip-path`: `path(\"M0 0\", \"M1 1\")`",
+            error.message
+        );
         Ok(())
     }
 
@@ -2456,6 +2503,65 @@ mod tests {
             UNKNOWN_COLR.replace("colr", "object-postion"),
             error.message
         );
+        Ok(())
+    }
+
+    // The values the declaration check exempts by shape are ones lightningcss
+    // could not parse, which it prints from the tokens it kept: the compiled
+    // CSS holds each declaration whole, the only changes being a string in
+    // double quotes, no whitespace within a function's parentheses at either
+    // end and `!important` closed up, and passes the check again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pack_keeps_the_values_exempt_by_shape() -> Result<(), Box<dyn std::error::Error>> {
+        for (declaration, compiled) in [
+            ("image-rendering: pixelated", "image-rendering:pixelated"),
+            (
+                "image-rendering: crisp-edges",
+                "image-rendering:crisp-edges",
+            ),
+            ("image-rendering: smooth", "image-rendering:smooth"),
+            (
+                "image-rendering: high-quality",
+                "image-rendering:high-quality",
+            ),
+            (
+                "image-rendering: Pixelated !important",
+                "image-rendering:Pixelated!important",
+            ),
+            (
+                "clip-path: path('M0 0 L10 10 Z')",
+                "clip-path:path(\"M0 0 L10 10 Z\")",
+            ),
+            (
+                "clip-path: path( evenodd , 'M0 0 L10 10 Z' ) border-box",
+                "clip-path:path(evenodd , \"M0 0 L10 10 Z\") border-box",
+            ),
+            (
+                "clip-path: view-box path(nonzero,\"M0 0\")",
+                "clip-path:view-box path(nonzero,\"M0 0\")",
+            ),
+            (
+                "clip-path: path('M0 0')fill-box !important",
+                "clip-path:path(\"M0 0\")fill-box!important",
+            ),
+            (
+                "clip-path: path('M1 1 \\'a\\' \\\\ \\\"')",
+                "clip-path:path(\"M1 1 'a' \\\\ \\\"\")",
+            ),
+            (
+                "-webkit-clip-path: path('M0 0')",
+                "-webkit-clip-path:path(\"M0 0\")",
+            ),
+            (
+                "-webkit-mask-composite: source-over, xor",
+                "-webkit-mask-composite:source-over, xor",
+            ),
+        ] {
+            let pack = AssetPack::from_css(&format!("a {{ {declaration} }}"), "table.css")?;
+            assert_eq!(format!("a{{{compiled}}}"), pack.data(), "{declaration}");
+            check_css(pack.data(), "table.css")?;
+        }
         Ok(())
     }
 
@@ -2813,6 +2919,104 @@ mod tests {
             &tokens("anchor(--x bottom)")?
         ));
         assert!(!is_inset_with_anchor("top", &tokens("calc(1px + 2px)")?));
+
+        for keyword in IMAGE_RENDERING_KEYWORDS {
+            assert!(is_image_rendering_keyword(
+                "image-rendering",
+                &tokens(keyword)?
+            ));
+        }
+        assert!(is_image_rendering_keyword(
+            "image-rendering",
+            &tokens(" Crisp-Edges ")?
+        ));
+        assert!(!is_image_rendering_keyword("width", &tokens("pixelated")?));
+        for value in [
+            "pixellated",
+            "pixelated smooth",
+            "pixelated url(x)",
+            "pixelated var(--x)",
+            "\"pixelated\"",
+            "pixelated()",
+            "/**/pixelated",
+            "inherit",
+            "",
+        ] {
+            assert!(
+                !is_image_rendering_keyword("image-rendering", &tokens(value)?),
+                "{value}"
+            );
+        }
+
+        for value in [
+            "path('M0 0')",
+            "path( \"M0 0\" )",
+            "path(evenodd, 'M0 0')",
+            "path(NonZero,'M0 0')",
+            "path('M0 0') border-box",
+            "path('M0 0')stroke-box",
+            "Margin-Box PATH('M0 0')",
+            "path('')",
+        ] {
+            assert!(is_clip_path_path("clip-path", &tokens(value)?), "{value}");
+        }
+        for geometry_box in GEOMETRY_BOXES {
+            let value = format!("path('M0 0') {geometry_box}");
+            let list = TokenList::parse_string_with_options(&value, ParserOptions::default())
+                .map_err(|e| format!("can't parse {value}: {e:?}"))?;
+            assert!(is_clip_path_path("clip-path", &list), "{value}");
+        }
+        assert!(!is_clip_path_path("width", &tokens("path('M0 0')")?));
+        assert!(!is_clip_path_path("mask-clip", &tokens("path('M0 0')")?));
+        for value in [
+            "",
+            "border-box",
+            "path()",
+            "path(evenodd)",
+            "path(evenodd,)",
+            "path(, 'M0 0')",
+            "path(evenodd 'M0 0')",
+            "path(inherit, 'M0 0')",
+            "path('M0 0',)",
+            "path('M0 0' 'M1 1')",
+            "path(url(x))",
+            "path(url('x'))",
+            "path(URL('x'))",
+            "path(src('x'))",
+            "path(evenodd, url(x))",
+            "path(var(--d))",
+            "path(evenodd, var(--d))",
+            "path(var(--rule), 'M0 0')",
+            "path(env(d))",
+            "path(attr(d))",
+            "path(image-set('x' 1x))",
+            "path(--d)",
+            "path(('M0 0'))",
+            "path(['M0 0'])",
+            "path({'M0 0'})",
+            "path(/**/'M0 0')",
+            "path('M0 0')/**/",
+            "path('M0 0') var(--box)",
+            "path('M0 0') url(#c)",
+            "path('M0 0') url('x')",
+            "path('M0 0') image-set('x' 1x)",
+            "path('M0 0') border-box border-box",
+            "border-box path('M0 0') border-box",
+            "path('M0 0') 'x'",
+            "path('M0 0'), path('M1 1')",
+            "path('M0 0') path('M1 1')",
+            "path('M0 0') none",
+            "path('M0 0') inherit",
+            "path('M0 0') !important",
+            "path('M0 0');",
+            "circle(50%) path('M0 0')",
+            "paths('M0 0')",
+            "-webkit-path('M0 0')",
+            "'M0 0'",
+            "path 'M0 0'",
+        ] {
+            assert!(!is_clip_path_path("clip-path", &tokens(value)?), "{value}");
+        }
         Ok(())
     }
 
