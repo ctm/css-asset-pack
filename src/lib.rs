@@ -2089,7 +2089,10 @@ mod tests {
     // KNOWN_UNLISTED_PROPERTIES lists it. A name it knows, with a value its
     // parser lacks, is refused as unparseable, which the list cannot change:
     // of `image-rendering`'s values it parses only `auto`, and `clip-path`
-    // has no `path()`.
+    // has no `path()`. A `var()`, an `env()` or a lone CSS-wide keyword
+    // explains any value, those two properties' included. lightningcss has a
+    // parser for `-webkit-mask-composite` that no name reaches: it takes the
+    // prefix off first and finds a `mask-composite` that allows none.
     #[test]
     fn checks_the_properties_a_picture_is_styled_with() -> Result<(), Box<dyn std::error::Error>> {
         let unknown = |name: &str| Some(UNKNOWN_COLR.replace("colr", name));
@@ -2110,6 +2113,37 @@ mod tests {
                 unparseable("clip-path", "path(\"M0 0 L10 10 Z\")"),
             ),
             (
+                "clip-path: path(evenodd, 'M0 0 L10 10 Z')",
+                unparseable("clip-path", "path(evenodd, \"M0 0 L10 10 Z\")"),
+            ),
+            (
+                "clip-path: path(nonzero,\"M0 0\")",
+                unparseable("clip-path", "path(nonzero,\"M0 0\")"),
+            ),
+            (
+                "clip-path: path('M0 0') border-box",
+                unparseable("clip-path", "path(\"M0 0\") border-box"),
+            ),
+            (
+                "clip-path: view-box path('M0 0')",
+                unparseable("clip-path", "view-box path(\"M0 0\")"),
+            ),
+            (
+                "clip-path: PATH(EvenOdd, 'M0 0')Fill-Box",
+                unparseable("clip-path", "PATH(EvenOdd, \"M0 0\")Fill-Box"),
+            ),
+            (
+                "clip-path: path('M0 0') !important",
+                unparseable("clip-path", "path(\"M0 0\")"),
+            ),
+            (
+                "-webkit-clip-path: path('M0 0')",
+                unparseable("clip-path", "path(\"M0 0\")"),
+            ),
+            ("clip-path: revert", None),
+            ("clip-path: path(var(--d))", None),
+            ("clip-path: path(env(d))", None),
+            (
                 "mask: radial-gradient(circle, black 60%, transparent 61%) center / cover no-repeat",
                 None,
             ),
@@ -2124,6 +2158,14 @@ mod tests {
             ("mask-origin: content-box", None),
             ("mask-size: cover", None),
             ("mask-composite: intersect", None),
+            (
+                "-webkit-mask-composite: source-over",
+                unknown("-webkit-mask-composite"),
+            ),
+            (
+                "-webkit-mask-composite: source-over, xor",
+                unknown("-webkit-mask-composite"),
+            ),
             ("mask-type: luminance", None),
             (
                 "-webkit-mask-image: linear-gradient(black, transparent)",
@@ -2150,6 +2192,20 @@ mod tests {
                 unparseable("image-rendering", "smooth"),
             ),
             (
+                "image-rendering: high-quality",
+                unparseable("image-rendering", "high-quality"),
+            ),
+            (
+                "image-rendering: PIXELATED",
+                unparseable("image-rendering", "PIXELATED"),
+            ),
+            (
+                "image-rendering: pixelated !important",
+                unparseable("image-rendering", "pixelated"),
+            ),
+            ("image-rendering: inherit", None),
+            ("image-rendering: var(--r)", None),
+            (
                 "box-shadow: inset 0 0 0 2px gold, 0 2px 6px rgb(0 0 0 / 50%)",
                 None,
             ),
@@ -2161,6 +2217,219 @@ mod tests {
                 (got, expected) => {
                     return Err(format!("{css}: expected {expected:?}, got {got:?}").into());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    // What the declaration check refuses of `image-rendering` and of a
+    // `clip-path` holding a `path()`, each with its exact message: a value
+    // that is nearly one CSS defines, and a name those values are not for.
+    #[test]
+    fn refuses_what_is_nearly_a_pictures_value() -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = |name: &str| UNKNOWN_COLR.replace("colr", name);
+        let unparseable =
+            |name: &str, value: &str| format!("unparseable value for `{name}`: `{value}`");
+        for (declaration, expected) in [
+            (
+                "image-rendering: pixellated",
+                unparseable("image-rendering", "pixellated"),
+            ),
+            (
+                "image-rendering: pixelated url(x)",
+                unparseable("image-rendering", "pixelated url(\"x\")"),
+            ),
+            (
+                "image-rendering: pixelated smooth",
+                unparseable("image-rendering", "pixelated smooth"),
+            ),
+            (
+                "image-rendering: pixelated, smooth",
+                unparseable("image-rendering", "pixelated, smooth"),
+            ),
+            (
+                "image-rendering: 'pixelated'",
+                unparseable("image-rendering", "\"pixelated\""),
+            ),
+            (
+                "image-rendering: pixelated()",
+                unparseable("image-rendering", "pixelated()"),
+            ),
+            (
+                "image-rendering: optimizeSpeed",
+                unparseable("image-rendering", "optimizeSpeed"),
+            ),
+            (
+                "image-rendering: crisp-edges 1",
+                unparseable("image-rendering", "crisp-edges 1"),
+            ),
+            (
+                "image-rendering: /* c */ pixelated",
+                unparseable("image-rendering", "/* c */ pixelated"),
+            ),
+            (
+                "image-rendering: border-box",
+                unparseable("image-rendering", "border-box"),
+            ),
+            (
+                "image-rendering: attr(r)",
+                unparseable("image-rendering", "attr(r)"),
+            ),
+            (
+                "-webkit-image-rendering: pixelated",
+                unknown("-webkit-image-rendering"),
+            ),
+            ("width: pixelated", unparseable("width", "pixelated")),
+            (
+                "width: path('M0 0')",
+                unparseable("width", "path(\"M0 0\")"),
+            ),
+            ("clip-path: path()", unparseable("clip-path", "path()")),
+            (
+                "clip-path: path(url(x))",
+                unparseable("clip-path", "path(url(\"x\"))"),
+            ),
+            (
+                "clip-path: path(url('x'))",
+                unparseable("clip-path", "path(url(\"x\"))"),
+            ),
+            (
+                "clip-path: path(evenodd, url(x))",
+                unparseable("clip-path", "path(evenodd, url(\"x\"))"),
+            ),
+            (
+                "clip-path: path('M0 0', 'M1 1')",
+                unparseable("clip-path", "path(\"M0 0\", \"M1 1\")"),
+            ),
+            (
+                "clip-path: path('M0 0' 'M1 1')",
+                unparseable("clip-path", "path(\"M0 0\" \"M1 1\")"),
+            ),
+            (
+                "clip-path: path(evenodd 'M0 0')",
+                unparseable("clip-path", "path(evenodd \"M0 0\")"),
+            ),
+            (
+                "clip-path: path(evenod, 'M0 0')",
+                unparseable("clip-path", "path(evenod, \"M0 0\")"),
+            ),
+            (
+                "clip-path: path('M0 0', evenodd)",
+                unparseable("clip-path", "path(\"M0 0\", evenodd)"),
+            ),
+            (
+                "clip-path: path(evenodd, nonzero, 'M0 0')",
+                unparseable("clip-path", "path(evenodd, nonzero, \"M0 0\")"),
+            ),
+            (
+                "clip-path: path(evenodd,, 'M0 0')",
+                unparseable("clip-path", "path(evenodd,, \"M0 0\")"),
+            ),
+            (
+                "clip-path: path(M0 0)",
+                unparseable("clip-path", "path(M0 0)"),
+            ),
+            (
+                "clip-path: path(attr(d))",
+                unparseable("clip-path", "path(attr(d))"),
+            ),
+            (
+                "clip-path: path(calc(1))",
+                unparseable("clip-path", "path(calc(1))"),
+            ),
+            (
+                "clip-path: path(('M0 0'))",
+                unparseable("clip-path", "path((\"M0 0\"))"),
+            ),
+            (
+                "clip-path: path(/* c */ 'M0 0')",
+                unparseable("clip-path", "path(/* c */ \"M0 0\")"),
+            ),
+            (
+                "clip-path: path(evenodd, 'M0 0' border-box)",
+                unparseable("clip-path", "path(evenodd, \"M0 0\" border-box)"),
+            ),
+            (
+                "clip-path: path('M0 0') url(#c)",
+                unparseable("clip-path", "path(\"M0 0\") url(\"#c\")"),
+            ),
+            (
+                "clip-path: url(#c) path('M0 0')",
+                unparseable("clip-path", "url(\"#c\") path(\"M0 0\")"),
+            ),
+            (
+                "clip-path: path('M0 0') border-box content-box",
+                unparseable("clip-path", "path(\"M0 0\") border-box content-box"),
+            ),
+            (
+                "clip-path: border-box path('M0 0') border-box",
+                unparseable("clip-path", "border-box path(\"M0 0\") border-box"),
+            ),
+            (
+                "clip-path: path('M0 0') border",
+                unparseable("clip-path", "path(\"M0 0\") border"),
+            ),
+            (
+                "clip-path: path('M0 0') path('M1 1')",
+                unparseable("clip-path", "path(\"M0 0\") path(\"M1 1\")"),
+            ),
+            (
+                "clip-path: path('M0 0'), path('M1 1')",
+                unparseable("clip-path", "path(\"M0 0\"), path(\"M1 1\")"),
+            ),
+            (
+                "clip-path: path('M0 0') / border-box",
+                unparseable("clip-path", "path(\"M0 0\") / border-box"),
+            ),
+            (
+                "clip-path: path('M0 0') inherit",
+                unparseable("clip-path", "path(\"M0 0\") inherit"),
+            ),
+            (
+                "clip-path: path('M0 0') 1px",
+                unparseable("clip-path", "path(\"M0 0\") 1px"),
+            ),
+            (
+                "clip-path: pth('M0 0')",
+                unparseable("clip-path", "pth(\"M0 0\")"),
+            ),
+            (
+                "clip-path: path('M0 0') /* c */",
+                unparseable("clip-path", "path(\"M0 0\") /* c */"),
+            ),
+            // The `}` is within the parentheses, so the rule never closes.
+            (
+                "clip-path: path('M0 0'",
+                "Unexpected token CloseCurlyBracket".to_string(),
+            ),
+            // A string ends at a newline, as a bad string.
+            (
+                "clip-path: path('M0\n0')",
+                "Unexpected token BadString(\"M0\")".to_string(),
+            ),
+        ] {
+            let css = format!("a {{ {declaration} }}");
+            match check_css(&css, "table.css") {
+                Err(error) if error.message == expected => {}
+                got => return Err(format!("{css}: expected {expected:?}, got {got:?}").into()),
+            }
+        }
+        Ok(())
+    }
+
+    // CSS closes what is open at the end of input, so a `path()` left open
+    // there, or its string, is the value it would be if closed, and is
+    // checked as that value: the open string takes the rule's `}` with it.
+    #[test]
+    fn checks_a_path_the_end_of_input_closes() -> Result<(), Box<dyn std::error::Error>> {
+        for (css, value) in [
+            ("a { clip-path: path('M0 0'", "path(\"M0 0\")"),
+            ("a { clip-path: path('M0 0 }", "path(\"M0 0 }\")"),
+        ] {
+            let expected = format!("unparseable value for `clip-path`: `{value}`");
+            match check_css(css, "table.css") {
+                Err(error) if error.message == expected => {}
+                got => return Err(format!("{css}: expected {expected:?}, got {got:?}").into()),
             }
         }
         Ok(())
