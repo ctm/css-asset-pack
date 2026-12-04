@@ -222,13 +222,13 @@ pub const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The most bytes the entries a pack uses may be once unpacked, all told:
 /// [`MAX_PACK_BYTES`], so a zip whose entries compress far better than any
-/// real asset (a zip bomb) is refused however small the zip is. A
-/// stylesheet is counted once for each `@import` the compiler inlines, and
-/// a Sass stylesheet as its CSS, once compiled, in place of its source,
-/// since Sass reads a partial once however often it is loaded and a loop
-/// makes more CSS than it reads. So neither repeated imports nor Sass can amplify the
-/// compiled CSS past it. Sass is compiled whole before its CSS is counted,
-/// so the time a Sass compile takes is not bounded by this.
+/// real asset (a zip bomb) is refused however small the zip is. A stylesheet
+/// is counted once for each `@import` the compiler inlines, and a Sass
+/// stylesheet as its CSS, once compiled, in place of its source, since Sass
+/// reads a partial once however often it is loaded and a loop makes more CSS
+/// than it reads. So neither repeated imports nor Sass can amplify the
+/// compiled CSS past it. Sass is compiled whole before its CSS is counted, so
+/// the time a Sass compile takes is not bounded by this.
 pub const MAX_UNPACKED_BYTES: u64 = MAX_PACK_BYTES;
 
 /// The most stylesheets a pack may be compiling at once: its stylesheet,
