@@ -184,8 +184,9 @@ pub enum Error {
 
     #[error(
         "the pack's entries are more than the {limit} bytes they may be, \
-         unpacked, a stylesheet counted once for each `@import` of it and \
-         the CSS a Sass stylesheet compiles to counted with them"
+         unpacked, a stylesheet counted once for each `@import` the \
+         compiler inlines and the CSS a Sass stylesheet compiles to \
+         counted with them"
     )]
     UnpackedTooLarge { limit: u64 },
 
@@ -1604,7 +1605,11 @@ fn in_image(name: &str) -> InImage {
 /// browser could substitute what is not listed into a string it fetches,
 /// so it is refused, however harmless it may be. A browser reads
 /// parentheses as a simple block, not a URL, so a string within them is
-/// never resolved and is refused too.
+/// never resolved and is refused too. A function within parentheses has
+/// its arguments checked as its own, from depth 0, so the string in
+/// `image-set((image("a.png")) 1x)` passes here: it is image()'s own
+/// string, resolved as an image's URL, and `output_check::scanned` checks
+/// it again in the compiled CSS.
 fn unlisted_in_image(tokens: &TokenList, strings: bool) -> Option<String> {
     let mut depth = 0_usize;
     tokens.0.iter().find_map(|token| match token {
