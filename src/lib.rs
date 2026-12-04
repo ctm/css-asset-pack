@@ -3850,20 +3850,23 @@ mod tests {
         Ok(())
     }
 
-    // A `.sass` entry, as the pack's stylesheet or `@import`-ed by a CSS
-    // one, is read as the indented syntax and a `.scss` entry as SCSS.
-    // Falsification: compiling every Sass entry as SCSS, as before, refuses
-    // the `.sass` ones ("top-level declarations aren't allowed"); compiling
-    // every one as the indented syntax refuses the `.scss` one.
+    // A `.sass` entry, its name in any case, as the pack's stylesheet or
+    // `@import`-ed by a CSS one, is read as the indented syntax and a
+    // `.scss` entry as SCSS. Falsification: compiling every Sass entry as
+    // SCSS, as before, refuses the `.sass` ones ("top-level declarations
+    // aren't allowed"); compiling every one as the indented syntax refuses
+    // the `.scss` one; `has_suffix` matching case refuses `TABLE.SASS`.
     #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
     #[test]
     fn a_sass_entry_is_read_by_its_syntax() -> Result<(), Box<dyn std::error::Error>> {
         let indented = &b"$ink: #123456\n.a\n  color: $ink\n  .b\n    color: blue\n"[..];
         let scss = &b"$ink: #654321;\n.c { color: $ink; .d { color: red; } }\n"[..];
-        let pack = AssetPack::new(zip_of(&[("table.sass", indented)])?, "table.sass")?;
-        let data = pack.data();
-        for wanted in [".a{color:#123456}", ".a .b{color:#00f}"] {
-            assert!(data.contains(wanted), "expected {wanted} in {data}");
+        for name in ["table.sass", "TABLE.SASS"] {
+            let pack = AssetPack::new(zip_of(&[(name, indented)])?, name)?;
+            let data = pack.data();
+            for wanted in [".a{color:#123456}", ".a .b{color:#00f}"] {
+                assert!(data.contains(wanted), "{name}: expected {wanted} in {data}");
+            }
         }
         let pack = AssetPack::new(zip_of(&[("table.scss", scss)])?, "table.scss")?;
         let data = pack.data();
