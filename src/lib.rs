@@ -2080,6 +2080,92 @@ mod tests {
         Ok(())
     }
 
+    // What the declaration check makes of the properties a pack styling a
+    // picture, or the slot that holds it, would plainly use: `None` expects
+    // the declaration to pass, `Some` the exact message. A name this
+    // lightningcss does not know is refused as unknown unless
+    // KNOWN_UNLISTED_PROPERTIES lists it. A name it knows, with a value its
+    // parser lacks, is refused as unparseable, which the list cannot change:
+    // of `image-rendering`'s values it parses only `auto`, and `clip-path`
+    // has no `path()`.
+    #[test]
+    fn checks_the_properties_a_picture_is_styled_with() -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = |name: &str| Some(UNKNOWN_COLR.replace("colr", name));
+        let unparseable =
+            |name: &str, value: &str| Some(format!("unparseable value for `{name}`: `{value}`"));
+        for (declaration, expected) in [
+            ("object-fit: cover", unknown("object-fit")),
+            ("object-fit: scale-down", unknown("object-fit")),
+            (
+                "object-position: right 10px bottom 20%",
+                unknown("object-position"),
+            ),
+            ("aspect-ratio: auto 4 / 3", None),
+            ("clip-path: circle(50% at center) border-box", None),
+            ("clip-path: inset(0 round 8px)", None),
+            ("clip-path: polygon(0 0, 100% 0, 50% 100%)", None),
+            ("clip-path: url(#c)", None),
+            (
+                "clip-path: path('M0 0 L10 10 Z')",
+                unparseable("clip-path", "path(\"M0 0 L10 10 Z\")"),
+            ),
+            (
+                "mask: radial-gradient(circle, black 60%, transparent 61%) center / cover no-repeat",
+                None,
+            ),
+            (
+                "mask-image: url(#m), linear-gradient(black, transparent)",
+                None,
+            ),
+            ("mask-mode: alpha", None),
+            ("mask-repeat: no-repeat", None),
+            ("mask-position: center", None),
+            ("mask-clip: border-box", None),
+            ("mask-origin: content-box", None),
+            ("mask-size: cover", None),
+            ("mask-composite: intersect", None),
+            ("mask-type: luminance", None),
+            (
+                "-webkit-mask-image: linear-gradient(black, transparent)",
+                None,
+            ),
+            ("border-radius: 50%", None),
+            ("border-radius: 8px / 4px", None),
+            ("border-top-left-radius: 50%", None),
+            (
+                "filter: drop-shadow(0 0 2px black) grayscale(1) url(#f)",
+                None,
+            ),
+            ("image-rendering: auto", None),
+            (
+                "image-rendering: pixelated",
+                unparseable("image-rendering", "pixelated"),
+            ),
+            (
+                "image-rendering: crisp-edges",
+                unparseable("image-rendering", "crisp-edges"),
+            ),
+            (
+                "image-rendering: smooth",
+                unparseable("image-rendering", "smooth"),
+            ),
+            (
+                "box-shadow: inset 0 0 0 2px gold, 0 2px 6px rgb(0 0 0 / 50%)",
+                None,
+            ),
+        ] {
+            let css = format!("a {{ {declaration} }}");
+            match (check_css(&css, "table.css"), expected) {
+                (Ok(()), None) => {}
+                (Err(error), Some(message)) if error.message == message => {}
+                (got, expected) => {
+                    return Err(format!("{css}: expected {expected:?}, got {got:?}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     // `!important` declarations are kept in their own list, which the check
     // must visit too.
     #[test]
