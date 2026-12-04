@@ -302,6 +302,8 @@ pub const KNOWN_UNLISTED_PROPERTIES: &[&str] = &[
     "content",
     "float",
     "font-variant-numeric",
+    "object-fit",
+    "object-position",
     "outline-offset",
     "overflow-anchor",
     "pointer-events",
@@ -2094,12 +2096,10 @@ mod tests {
         let unparseable =
             |name: &str, value: &str| Some(format!("unparseable value for `{name}`: `{value}`"));
         for (declaration, expected) in [
-            ("object-fit: cover", unknown("object-fit")),
-            ("object-fit: scale-down", unknown("object-fit")),
-            (
-                "object-position: right 10px bottom 20%",
-                unknown("object-position"),
-            ),
+            ("object-fit: cover", None),
+            ("object-fit: scale-down", None),
+            ("object-fitt: cover", unknown("object-fitt")),
+            ("object-position: right 10px bottom 20%", None),
             ("aspect-ratio: auto 4 / 3", None),
             ("clip-path: circle(50% at center) border-box", None),
             ("clip-path: inset(0 round 8px)", None),
@@ -2163,6 +2163,29 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    // A pack may give its picture its own object-fit and object-position:
+    // the pack compiles and its CSS passes the declaration check, while a
+    // misspelling beside them is still refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pack_may_fit_its_picture() -> Result<(), Box<dyn std::error::Error>> {
+        let css = ".avatar img { width: 100%; height: 100%; object-fit: cover; \
+                   object-position: 50% 0 }";
+        let pack = AssetPack::from_css(css, "table.css")?;
+        check_css(pack.data(), "table.css")?;
+
+        let misspelt = AssetPack::from_css(
+            &css.replace("object-position", "object-postion"),
+            "table.css",
+        )?;
+        let error = check_css(misspelt.data(), "table.css").unwrap_err();
+        assert_eq!(
+            UNKNOWN_COLR.replace("colr", "object-postion"),
+            error.message
+        );
         Ok(())
     }
 
