@@ -185,8 +185,8 @@ pub enum Error {
     #[error(
         "the pack's entries are more than the {limit} bytes they may be, \
          unpacked, a stylesheet counted once for each `@import` the \
-         compiler inlines and the CSS a Sass stylesheet compiles to \
-         counted with them"
+         compiler inlines and a Sass stylesheet counted as the CSS it \
+         compiles to"
     )]
     UnpackedTooLarge { limit: u64 },
 
@@ -224,9 +224,9 @@ pub const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 /// [`MAX_PACK_BYTES`], so a zip whose entries compress far better than any
 /// real asset (a zip bomb) is refused however small the zip is. A
 /// stylesheet is counted once for each `@import` the compiler inlines, and
-/// a Sass stylesheet's CSS, once compiled, is counted too, since Sass
-/// reads a partial once however often it is loaded and a loop makes more
-/// CSS than it reads. So neither repeated imports nor Sass can amplify the
+/// a Sass stylesheet as its CSS, once compiled, in place of its source,
+/// since Sass reads a partial once however often it is loaded and a loop
+/// makes more CSS than it reads. So neither repeated imports nor Sass can amplify the
 /// compiled CSS past it. Sass is compiled whole before its CSS is counted,
 /// so the time a Sass compile takes is not bounded by this.
 pub const MAX_UNPACKED_BYTES: u64 = MAX_PACK_BYTES;
@@ -1077,13 +1077,16 @@ impl<R: Read + Seek> Builder<R> {
     /// in `.sass` and as SCSS when it ends in `.scss`. That Sass may load
     /// the pack's other Sass and CSS entries and nothing else
     /// ([`sass_import::PackImporter`]). The CSS a Sass compile makes is
-    /// counted against [`MAX_UNPACKED_BYTES`] as the entries read are,
-    /// since it can be far more than they are: sasso reads a partial once
-    /// however often it is loaded, and a loop makes as much CSS as it
-    /// repeats. sasso has no way to stop a compile early, so this refuses
-    /// such CSS only once it is made.
+    /// counted against [`MAX_UNPACKED_BYTES`] as the entries read are, in
+    /// place of the Sass entry's own source, which it holds, since it can
+    /// be far more than they are: sasso reads a partial once however often
+    /// it is loaded, and a loop makes as much CSS as it repeats. sasso has
+    /// no way to stop a compile early, so this refuses such CSS only once
+    /// it is made.
     fn stylesheet_source(&mut self, filename: &str) -> Result<String, Error> {
         let bytes = self.entry(filename)?;
+        #[cfg(feature = "sasso")]
+        let source_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let is_sass = is_sass(filename);
         #[cfg(not(feature = "sasso"))]
         if is_sass {
@@ -1108,6 +1111,7 @@ impl<R: Read + Seek> Builder<R> {
                 return Err(failure);
             }
             let compiled = compiled.map_err(Error::CantParseSass)?;
+            self.unpacked = self.unpacked.saturating_sub(source_size);
             self.count_unpacked(u64::try_from(compiled.len()).unwrap_or(u64::MAX))?;
             compiled
         } else {
@@ -1787,8 +1791,8 @@ impl AssetPack {
     ///   each entry it uses at most [`MAX_ENTRY_BYTES`] unpacked
     ///   ([`Error::EntryTooLarge`]), and those entries at most
     ///   [`MAX_UNPACKED_BYTES`] unpacked all told, a stylesheet counted once
-    ///   for each `@import` the compiler inlines and the CSS each Sass
-    ///   compile makes counted with them ([`Error::UnpackedTooLarge`]).
+    ///   for each `@import` the compiler inlines and a Sass stylesheet as
+    ///   the CSS it compiles to ([`Error::UnpackedTooLarge`]).
     ///   Sass is compiled whole before its CSS is counted, so a short Sass
     ///   loop that makes too much CSS is refused only once it has run.
     pub fn new<R: Read + Seek>(reader: R, top_level: &str) -> Result<Self, Error> {
@@ -3974,6 +3978,33 @@ mod tests {
                 result.map(|pack| pack.data().len())
             );
         }
+        Ok(())
+    }
+
+    // A Sass entry is counted as the CSS it compiles to, in place of its
+    // own source: a compact entry within MAX_ENTRY_BYTES whose expanded CSS
+    // is within MAX_UNPACKED_BYTES, but not with the source beside it, is
+    // accepted, as the same rules in a CSS entry are. Falsification:
+    // `stylesheet_source` counting the entry's source as well as its CSS
+    // refuses it as UnpackedTooLarge.
+    #[cfg(all(feature = "sasso", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_sass_entry_is_counted_as_its_css_alone() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fmt::Write;
+
+        const RULES: usize = 220_000;
+        let mut sass = String::with_capacity(RULES * 16);
+        for i in 0..RULES {
+            write!(sass, ".r{i:07}{{c:red}}")?;
+        }
+        let source = u64::try_from(sass.len())?;
+        let css = u64::try_from(sasso::compile(&sass, &sasso::Options::default())?.len())?;
+        assert!(source <= MAX_ENTRY_BYTES, "{source}");
+        assert!(css <= MAX_UNPACKED_BYTES, "{css}");
+        assert!(source + css > MAX_UNPACKED_BYTES, "{source} + {css}");
+        let pack = AssetPack::new(zip_of(&[("table.scss", sass.as_bytes())])?, "table.scss")?;
+        let last = format!(".r{:07}{{c:red}}", RULES - 1);
+        assert!(pack.data().contains(&last), "{last}");
         Ok(())
     }
 
