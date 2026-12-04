@@ -294,9 +294,12 @@ fn syntax_error(error: LightningCssError<ParserError>, filename: &str) -> CssSyn
 /// support but lightningcss does not know belongs here — the one-line fix when
 /// a newly adopted property is reported. A vendor prefix earns no exemption of
 /// its own, since a typo can be prefixed too, so `-ms-overflow-style` is
-/// listed like any other name. Keep this sorted.
+/// listed like any other name. `-webkit-mask-composite` has a parser no name
+/// reaches: lightningcss takes the prefix off first and looks up a
+/// `mask-composite` that allows none. Keep this sorted.
 pub const KNOWN_UNLISTED_PROPERTIES: &[&str] = &[
     "-ms-overflow-style",
+    "-webkit-mask-composite",
     "anchor-name",
     "border-collapse",
     "content",
@@ -2091,8 +2094,8 @@ mod tests {
     // of `image-rendering`'s values it parses only `auto`, and `clip-path`
     // has no `path()`. A `var()`, an `env()` or a lone CSS-wide keyword
     // explains any value, those two properties' included. lightningcss has a
-    // parser for `-webkit-mask-composite` that no name reaches: it takes the
-    // prefix off first and finds a `mask-composite` that allows none.
+    // parser for `-webkit-mask-composite` that no name reaches, so the name
+    // is listed.
     #[test]
     fn checks_the_properties_a_picture_is_styled_with() -> Result<(), Box<dyn std::error::Error>> {
         let unknown = |name: &str| Some(UNKNOWN_COLR.replace("colr", name));
@@ -2158,13 +2161,11 @@ mod tests {
             ("mask-origin: content-box", None),
             ("mask-size: cover", None),
             ("mask-composite: intersect", None),
+            ("-webkit-mask-composite: source-over", None),
+            ("-webkit-mask-composite: source-over, xor", None),
             (
-                "-webkit-mask-composite: source-over",
-                unknown("-webkit-mask-composite"),
-            ),
-            (
-                "-webkit-mask-composite: source-over, xor",
-                unknown("-webkit-mask-composite"),
+                "-webkit-mask-compsite: source-over",
+                unknown("-webkit-mask-compsite"),
             ),
             ("mask-type: luminance", None),
             (
