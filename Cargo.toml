@@ -1,6 +1,6 @@
 [package]
 name = "css-asset-pack"
-version = "0.1.30"
+version = "0.1.31"
 description = """
 Allows a zip file containing a top-level CSS file and assets (e.g.,
 image files, fonts) to be transformed into Object URLs that can then
@@ -24,7 +24,7 @@ lightningcss = { version = "1.0.0-alpha.72", default-features = false, features 
 thiserror = "2.0"
 # Reads a pack's manifest, pack.json.
 serde_json = "1.0"
-sasso = { version = "0.22.0", optional = true }
+sasso = { version = "0.23.0", optional = true }
 mime_guess = { version = "2.0", default-features = false, optional = true }
 
 # The web build turns assets into blob Object URLs via the browser's `URL`.
