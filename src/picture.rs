@@ -1,8 +1,9 @@
 //! The picture a pack's manifest names as its `thumbnail`: which of the
-//! three formats it may have it is in, and its size in pixels, both read
-//! from its bytes. A pack comes from a stranger, so the readers here only
-//! step through slices of the bytes they are given: no length a header
-//! declares is allocated, and one that runs past the end is refused.
+//! three formats it may have it is in, its size in pixels and whether it is
+//! animated, all read from its bytes. A pack comes from a stranger, so the
+//! readers here only step through slices of the bytes they are given: no
+//! length a header declares is allocated, and one that runs past the end is
+//! refused.
 
 use crate::Error;
 
@@ -14,37 +15,47 @@ const PNG_MAX_SIDE: u32 = u32::MAX >> 1;
 /// A width and a height, in pixels.
 type Size = (u32, u32);
 
-/// What reads the size of a picture of one format, `None` when the picture
+/// What a picture's headers declare.
+struct Header {
+    size: Size,
+    is_animated: bool,
+}
+
+/// What reads the header of a picture of one format, `None` when the picture
 /// is cut short or damaged.
-type SizeReader = fn(&[u8]) -> Option<Size>;
+type HeaderReader = fn(&[u8]) -> Option<Header>;
 
 /// The picture a pack's manifest names as its `thumbnail`, a PNG, JPEG or
 /// WebP by its bytes, whatever its entry's name ends in. Its headers are
 /// read and its pixels are not decoded, so a picture whose pixel data is
-/// corrupt is not refused. What a picture must be beyond that, its shape or
-/// the most bytes it may be, is the host's to judge.
+/// corrupt is not refused. What a picture must be beyond that, its shape, the
+/// most bytes it may be or that it is a still one, is the host's to judge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
     bytes: Vec<u8>,
     media_type: &'static str,
     width: u32,
     height: u32,
+    is_animated: bool,
 }
 
 impl Picture {
     /// The picture `bytes`, the entry `name` of a pack, hold.
     pub(crate) fn read(name: &str, bytes: Vec<u8>) -> Result<Self, Error> {
-        let (media_type, size): (_, SizeReader) = if bytes.starts_with(PNG_SIGNATURE) {
-            ("image/png", png_size)
+        let (media_type, header): (_, HeaderReader) = if bytes.starts_with(PNG_SIGNATURE) {
+            ("image/png", png_header)
         } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-            ("image/jpeg", jpeg_size)
+            ("image/jpeg", jpeg_header)
         } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-            ("image/webp", webp_size)
+            ("image/webp", webp_header)
         } else {
             return Err(Error::ThumbnailNotAPicture(name.to_string()));
         };
-        let (width, height) = size(&bytes)
-            .filter(|&(width, height)| width > 0 && height > 0)
+        let Header {
+            size: (width, height),
+            is_animated,
+        } = header(&bytes)
+            .filter(|header| header.size.0 > 0 && header.size.1 > 0)
             .ok_or_else(|| Error::ThumbnailDamaged {
                 name: name.to_string(),
                 media_type,
@@ -54,6 +65,7 @@ impl Picture {
             media_type,
             width,
             height,
+            is_animated,
         })
     }
 
@@ -79,6 +91,14 @@ impl Picture {
     pub fn height(&self) -> u32 {
         self.height
     }
+
+    /// Whether the file declares itself animated: a PNG by an acTL chunk
+    /// before its first IDAT, a WebP by the animation bit of its VP8X chunk,
+    /// a JPEG never. The frames are not counted, so a file that declares an
+    /// animation and holds one frame or none is animated here.
+    pub fn is_animated(&self) -> bool {
+        self.is_animated
+    }
 }
 
 /// The next `N` bytes of `rest`, which is left after them.
@@ -95,13 +115,15 @@ fn take<'a>(rest: &mut &'a [u8], length: u32) -> Option<&'a [u8]> {
     Some(taken)
 }
 
-/// The size the IHDR chunk of the PNG `bytes` declares, `None` unless that
-/// chunk is first and alone and every chunk to the IEND is whole, an IDAT
-/// among them.
-fn png_size(bytes: &[u8]) -> Option<Size> {
+/// The size the IHDR chunk of the PNG `bytes` declares, and whether an acTL
+/// chunk comes before the first IDAT; one after it is out of place and
+/// ignored. `None` unless the IHDR is first and alone and every chunk to the
+/// IEND is whole, an IDAT among them.
+fn png_header(bytes: &[u8]) -> Option<Header> {
     let mut rest = bytes.get(PNG_SIGNATURE.len()..)?;
     let mut size = None;
     let mut has_data = false;
+    let mut is_animated = false;
     loop {
         let length = u32::from_be_bytes(array(&mut rest)?);
         let kind: [u8; 4] = array(&mut rest)?;
@@ -117,8 +139,9 @@ fn png_size(bytes: &[u8]) -> Option<Size> {
                 size = Some((width, height));
             }
             (b"IHDR", _) | (_, None) => return None,
+            (b"acTL", _) if !has_data => is_animated = true,
             (b"IDAT", _) => has_data = true,
-            (b"IEND", _) => return size.filter(|_| has_data),
+            (b"IEND", Some(size)) => return has_data.then_some(Header { size, is_animated }),
             _ => {}
         }
     }
@@ -127,7 +150,7 @@ fn png_size(bytes: &[u8]) -> Option<Size> {
 /// The size the frame header of the JPEG `bytes` declares, `None` unless
 /// there is one alone before the first scan, every segment to that scan is
 /// whole and an end-of-image marker follows it.
-fn jpeg_size(bytes: &[u8]) -> Option<Size> {
+fn jpeg_header(bytes: &[u8]) -> Option<Header> {
     let mut rest = bytes.get(2..)?;
     let mut size = None;
     loop {
@@ -163,22 +186,30 @@ fn jpeg_size(bytes: &[u8]) -> Option<Size> {
             }
             // An 0xff of a scan's data is followed by a 0, so this pair ends the
             // picture.
-            0xda => return size.filter(|_| rest.windows(2).any(|pair| pair == [0xff, 0xd9])),
+            0xda => {
+                let has_end = rest.windows(2).any(|pair| pair == [0xff, 0xd9]);
+                return size.filter(|_| has_end).map(|size| Header {
+                    size,
+                    is_animated: false,
+                });
+            }
             _ => {}
         }
     }
 }
 
 /// The size of the WebP `bytes`: its canvas's when it has a VP8X chunk, its
-/// one image's otherwise. `None` unless the file is as long as it declares
-/// and holds an image, of the canvas's size unless it is animated.
-fn webp_size(bytes: &[u8]) -> Option<Size> {
+/// one image's otherwise. The VP8X chunk's animation bit alone makes it
+/// animated. `None` unless the file is as long as it declares and holds a
+/// still image, of the canvas's size if there is one, or, with that bit set,
+/// an animation's frame.
+fn webp_header(bytes: &[u8]) -> Option<Header> {
     let mut rest = bytes.get(4..)?;
     let length = u32::from_le_bytes(array(&mut rest)?);
     let mut riff = take(&mut rest, length)?;
     let _webp: [u8; 4] = array(&mut riff)?;
     let mut canvas = None;
-    let mut animated = false;
+    let mut is_animated = false;
     loop {
         let kind: [u8; 4] = array(&mut riff)?;
         let length = u32::from_le_bytes(array(&mut riff)?);
@@ -194,7 +225,7 @@ fn webp_size(bytes: &[u8]) -> Option<Size> {
                 let &[flags, _, _, _, w0, w1, w2, h0, h1, h2] = data else {
                     return None;
                 };
-                animated = flags & 0x02 != 0;
+                is_animated = flags & 0x02 != 0;
                 canvas = Some((
                     u32::from_le_bytes([w0, w1, w2, 0]) + 1,
                     u32::from_le_bytes([h0, h1, h2, 0]) + 1,
@@ -202,10 +233,15 @@ fn webp_size(bytes: &[u8]) -> Option<Size> {
                 continue;
             }
             (_, None) => return None,
-            (b"ANMF", _) if animated => return canvas,
+            (b"ANMF", Some(size)) if is_animated => return Some(Header { size, is_animated }),
             _ => continue,
         };
-        return canvas.is_none_or(|canvas| canvas == image).then_some(image);
+        return canvas
+            .is_none_or(|canvas| canvas == image)
+            .then_some(Header {
+                size: image,
+                is_animated,
+            });
     }
 }
 
@@ -238,10 +274,13 @@ mod tests {
     const LOSSY: &[u8] = include_bytes!("../test-data/picture/lossy.webp");
     const LOSSLESS: &[u8] = include_bytes!("../test-data/picture/lossless.webp");
     const EXTENDED: &[u8] = include_bytes!("../test-data/picture/extended.webp");
+    const ANIMATED_PNG: &[u8] = include_bytes!("../test-data/picture/animated.png");
+    const ANIMATED_WEBP: &[u8] = include_bytes!("../test-data/picture/animated.webp");
 
     /// A picture of each kind an encoder writes, each 32 by 18 pixels.
-    const PICTURES: [(&str, &[u8]); 7] = [
+    const PICTURES: [(&str, &[u8]); 8] = [
         ("image/png", PNG),
+        ("image/png", ANIMATED_PNG),
         ("image/jpeg", JPEG),
         (
             "image/jpeg",
@@ -250,10 +289,7 @@ mod tests {
         ("image/webp", LOSSY),
         ("image/webp", LOSSLESS),
         ("image/webp", EXTENDED),
-        (
-            "image/webp",
-            include_bytes!("../test-data/picture/animated.webp"),
-        ),
+        ("image/webp", ANIMATED_WEBP),
     ];
 
     fn read(bytes: &[u8]) -> Result<Picture, Error> {
@@ -286,9 +322,56 @@ mod tests {
             assert_eq!(picture.media_type(), media_type);
             assert_eq!((picture.width(), picture.height()), (32, 18));
             assert_eq!(picture.bytes(), bytes);
+            assert_eq!(
+                picture.is_animated(),
+                [ANIMATED_PNG, ANIMATED_WEBP].contains(&bytes)
+            );
         }
         let photograph = read(include_bytes!("../test-data/easter-egg.jpg"))?;
         assert_eq!((photograph.width(), photograph.height()), (625, 350));
+        Ok(())
+    }
+
+    // An acTL makes a PNG animated by where it is, not by the frames it
+    // counts.
+    //
+    // Falsification: `png_header` taking an acTL wherever it is fails it.
+    #[test]
+    fn a_png_is_animated_by_an_actl_before_its_data() -> Result<(), Box<dyn std::error::Error>> {
+        // A chunk's length comes before its name, and an acTL is 20 bytes: a
+        // length, a name, a count of frames, a count of plays and a checksum.
+        let start = position(ANIMATED_PNG, b"acTL")? - 4;
+        for frames in [0, 1, u32::MAX] {
+            let counted = patched(ANIMATED_PNG, start + 8, &frames.to_be_bytes());
+            assert!(read(&counted)?.is_animated(), "{frames} frames");
+        }
+        let (before, rest) = ANIMATED_PNG.split_at(start);
+        let (actl, after) = rest.split_at(20);
+        assert!(!read(&[before, after].concat())?.is_animated(), "no acTL");
+        let (data, end) = after.split_at(after.len() - 12);
+        let late = [before, data, actl, end].concat();
+        assert!(!read(&late)?.is_animated(), "an acTL after the data");
+        Ok(())
+    }
+
+    // The animation bit makes a WebP animated, whatever chunks follow.
+    //
+    // Falsification: `webp_header` calling a file animated for its ANMF
+    // chunk, not its bit, fails it.
+    #[test]
+    fn a_webp_is_animated_by_its_animation_bit() -> Result<(), Box<dyn std::error::Error>> {
+        // The VP8X chunk's flags are at 20.
+        let bit_alone = patched(EXTENDED, 20, &[EXTENDED[20] | 0x02]);
+        assert!(
+            read(&bit_alone)?.is_animated(),
+            "a still image, the bit set"
+        );
+        let frame_alone = patched(ANIMATED_WEBP, 20, &[0]);
+        assert!(is_damaged(&frame_alone), "frames, the bit not set");
+        let mut late = [EXTENDED, b"ANMF\x00\x00\x00\x00"].concat();
+        let length = u32::try_from(late.len() - 8)?;
+        late = patched(&late, 4, &length.to_le_bytes());
+        assert!(!read(&late)?.is_animated(), "a frame after a still image");
         Ok(())
     }
 
@@ -304,9 +387,9 @@ mod tests {
 
     // Cut anywhere, a picture is refused, and never with a panic.
     //
-    // Falsification: `png_size` returning the size as soon as it has read
-    // the IHDR, `jpeg_size` as soon as it has read the frame header, or
-    // `webp_size` reading what is there of a file shorter than it declares
+    // Falsification: `png_header` returning the size as soon as it has read
+    // the IHDR, `jpeg_header` as soon as it has read the frame header, or
+    // `webp_header` reading what is there of a file shorter than it declares
     // fails it.
     #[test]
     fn refuses_a_picture_cut_short() {
