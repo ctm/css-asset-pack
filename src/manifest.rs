@@ -14,13 +14,14 @@ pub const MANIFEST: &str = "pack.json";
 
 /// The keys a manifest may hold. Any other is kept by name
 /// ([`Manifest::unknown_keys`]) and otherwise ignored.
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "name",
     "contract",
     "entry",
     "builds_on",
     "surfaces",
     "content",
+    "thumbnail",
 ];
 
 /// What the application a pack is for tells [`crate::AssetPack::open`].
@@ -53,6 +54,7 @@ pub struct Manifest {
     builds_on: BuildsOn,
     surfaces: BTreeMap<String, String>,
     content: Vec<Value>,
+    thumbnail: Option<String>,
     unknown_keys: Vec<String>,
 }
 
@@ -63,10 +65,12 @@ impl Manifest {
     /// `contract`, an integer from 0 to 2^32 - 1; and `builds_on`, `"none"`
     /// or one of `host`'s views. It may hold `entry`, a string, by default
     /// `host`'s default entry; `surfaces`, an object whose values are
-    /// strings; and `content`, an array. A key of another name is kept in
-    /// [`Manifest::unknown_keys`] and does not refuse the manifest, so a
-    /// pack written for a later manifest still applies. Whether `entry` is
-    /// a stylesheet the pack holds is checked as the pack is compiled.
+    /// strings; `content`, an array; and `thumbnail`, a string. A key of
+    /// another name is kept in [`Manifest::unknown_keys`] and does not
+    /// refuse the manifest, so a pack written for a later manifest still
+    /// applies. Whether `entry` is a stylesheet the pack holds is checked as
+    /// the pack is compiled, and whether `thumbnail` is a picture it holds
+    /// as the pack is opened ([`crate::AssetPack::open`]).
     pub fn parse(json: &str, host: &PackHost) -> Result<Self, Error> {
         let value: Value =
             serde_json::from_str(json).map_err(|e| Error::ManifestSyntax(e.to_string()))?;
@@ -112,6 +116,7 @@ impl Manifest {
             Some(Value::Array(content)) => content.clone(),
             Some(_) => return Err(field("content", "an array")),
         };
+        let thumbnail = string(&object, "thumbnail")?.map(str::to_string);
         let mut unknown_keys: Vec<String> = object
             .keys()
             .filter(|key| !KEYS.contains(&key.as_str()))
@@ -125,6 +130,7 @@ impl Manifest {
             builds_on,
             surfaces,
             content,
+            thumbnail,
             unknown_keys,
         })
     }
@@ -159,6 +165,12 @@ impl Manifest {
     /// it.
     pub fn content(&self) -> &[Value] {
         &self.content
+    }
+
+    /// The entry that is the pack's picture, which stands for the pack where
+    /// packs are listed. [`crate::AssetPack::thumbnail`] is the picture.
+    pub fn thumbnail(&self) -> Option<&str> {
+        self.thumbnail.as_deref()
     }
 
     /// The keys of the manifest that are none of those it may hold, sorted.
@@ -198,7 +210,8 @@ mod tests {
         "entry": "felt.css",
         "builds_on": "experimental",
         "surfaces": { "missed-blinds": "felt" },
-        "content": [{ "id": "intro" }]
+        "content": [{ "id": "intro" }],
+        "thumbnail": "art/felt.webp"
     }"#;
 
     fn parse(json: &str) -> Result<Manifest, Error> {
@@ -228,6 +241,7 @@ mod tests {
             Some("felt")
         );
         assert_eq!(manifest.content().len(), 1);
+        assert_eq!(manifest.thumbnail(), Some("art/felt.webp"));
         assert!(manifest.unknown_keys().is_empty());
         Ok(())
     }
@@ -239,6 +253,7 @@ mod tests {
         assert_eq!(manifest.builds_on(), &BuildsOn::NoView);
         assert!(manifest.surfaces().is_empty());
         assert!(manifest.content().is_empty());
+        assert_eq!(manifest.thumbnail(), None);
         Ok(())
     }
 
@@ -322,6 +337,11 @@ mod tests {
                 r#"{"name": "N", "contract": 1, "builds_on": "none", "content": {}}"#,
                 "content",
                 "an array",
+            ),
+            (
+                r#"{"name": "N", "contract": 1, "builds_on": "none", "thumbnail": null}"#,
+                "thumbnail",
+                "a string",
             ),
         ] {
             assert_eq!(

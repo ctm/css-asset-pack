@@ -43,10 +43,14 @@ use {
 
 mod manifest;
 mod output_check;
+mod picture;
 #[cfg(feature = "sasso")]
 mod sass_import;
 
-pub use manifest::{BuildsOn, MANIFEST, Manifest, PackHost};
+pub use {
+    manifest::{BuildsOn, MANIFEST, Manifest, PackHost},
+    picture::Picture,
+};
 
 // This is needed because a `@property` rule's initial value isn't visited
 // during a url visit, but if we try to visit Urls and Rules at the same
@@ -210,6 +214,24 @@ pub enum Error {
          first-party view ({views})"
     )]
     UnknownView { view: String, views: String },
+
+    #[error("pack.json's `thumbnail` is `{0}`, which names no entry in the pack")]
+    ThumbnailNotFound(String),
+
+    #[error(
+        "pack.json's `thumbnail` is `{0}`, whose contents are not a PNG, JPEG \
+         or WebP picture, the kinds a thumbnail may be"
+    )]
+    ThumbnailNotAPicture(String),
+
+    #[error(
+        "pack.json's `thumbnail` is `{name}`, which begins as a picture of \
+         type {media_type} does but is cut short or damaged"
+    )]
+    ThumbnailDamaged {
+        name: String,
+        media_type: &'static str,
+    },
 }
 
 /// The most bytes a pack's zip may be (C16 of mb2's
@@ -1133,6 +1155,15 @@ impl<R: Read + Seek> Builder<R> {
         Ok(())
     }
 
+    /// The picture in entry `name`, which the manifest names as its
+    /// `thumbnail`.
+    fn thumbnail(&mut self, name: &str) -> Result<Picture, Error> {
+        if !self.has_entry(name) {
+            return Err(Error::ThumbnailNotFound(name.to_string()));
+        }
+        Picture::read(name, self.entry(name)?)
+    }
+
     fn data(&mut self, filename: &str) -> Result<Vec<u8>, Error> {
         if is_stylesheet(filename) {
             Ok(self.compiled_entry(filename, false)?.into())
@@ -1824,6 +1855,8 @@ pub struct AssetPack {
     /// The pack's `pack.json`, `None` for a pack that has none or was
     /// built by [`AssetPack::new`] or [`AssetPack::from_css`].
     manifest: Option<Manifest>,
+    /// The picture the manifest names.
+    thumbnail: Option<Picture>,
     // Blob Object URLs must be revoked on drop; the native `data:` URIs are
     // self-contained and need no cleanup, so this field only exists on the web.
     #[cfg(target_arch = "wasm32")]
@@ -1892,7 +1925,7 @@ impl AssetPack {
         if !is_stylesheet(top_level) {
             return Err(Error::NotAStylesheet(top_level.to_string()));
         }
-        Self::compiled(Builder::of_zip(reader)?, top_level, None)
+        Self::compiled(Builder::of_zip(reader)?, top_level, None, None)
     }
 
     /// The pack in the zip `reader` reads, for `host`, compiled as
@@ -1901,6 +1934,11 @@ impl AssetPack {
     /// legacy pack, whose stylesheet is `host`'s default entry. The
     /// manifest is read as an entry the pack uses, under the same limits,
     /// and the pack is refused if [`Manifest::parse`] refuses its manifest.
+    /// The `thumbnail` a manifest names is read under those limits too,
+    /// counted once more when a stylesheet names the same entry, and the
+    /// pack is refused if it names no entry ([`Error::ThumbnailNotFound`])
+    /// or one that is not a whole PNG, JPEG or WebP by its bytes
+    /// ([`Error::ThumbnailNotAPicture`], [`Error::ThumbnailDamaged`]).
     pub fn open<R: Read + Seek>(reader: R, host: &PackHost) -> Result<Self, Error> {
         let mut builder = Builder::of_zip(reader)?;
         let manifest = if builder.has_entry(MANIFEST) {
@@ -1916,7 +1954,12 @@ impl AssetPack {
         if !is_stylesheet(&entry) {
             return Err(Error::NotAStylesheet(entry));
         }
-        Self::compiled(builder, &entry, manifest)
+        let thumbnail = manifest
+            .as_ref()
+            .and_then(Manifest::thumbnail)
+            .map(|name| builder.thumbnail(name))
+            .transpose()?;
+        Self::compiled(builder, &entry, manifest, thumbnail)
     }
 
     /// The pack `builder` reads, its stylesheet `top_level`, compiled.
@@ -1924,6 +1967,7 @@ impl AssetPack {
         mut builder: Builder<R>,
         top_level: &str,
         manifest: Option<Manifest>,
+        thumbnail: Option<Picture>,
     ) -> Result<Self, Error> {
         let data = builder
             .data(top_level)?
@@ -1932,6 +1976,7 @@ impl AssetPack {
         Ok(Self {
             data,
             manifest,
+            thumbnail,
             #[cfg(target_arch = "wasm32")]
             object_urls: builder.into_object_urls(),
         })
@@ -1954,6 +1999,7 @@ impl AssetPack {
         Ok(Self {
             data,
             manifest: None,
+            thumbnail: None,
             #[cfg(target_arch = "wasm32")]
             object_urls: builder.into_object_urls(),
         })
@@ -1966,6 +2012,12 @@ impl AssetPack {
     /// The pack's manifest, if [`AssetPack::open`] found one.
     pub fn manifest(&self) -> Option<&Manifest> {
         self.manifest.as_ref()
+    }
+
+    /// The picture the pack's manifest names as its `thumbnail`, `None` for
+    /// a manifest that names none and for a pack without a manifest.
+    pub fn thumbnail(&self) -> Option<&Picture> {
+        self.thumbnail.as_ref()
     }
 }
 
@@ -3275,6 +3327,129 @@ mod tests {
             open(&huge)?,
             Err(Error::EntryTooLarge { name, .. }) if name == "pack.json"
         ));
+        Ok(())
+    }
+
+    /// The pack of `entries` beside a `table.css` that names `named.png` and
+    /// a manifest whose `thumbnail` is `thumbnail`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pack_pictured(
+        thumbnail: &str,
+        entries: &[(&str, &[u8])],
+    ) -> Result<Result<AssetPack, Error>, Box<dyn std::error::Error>> {
+        let manifest = format!(
+            r#"{{"name": "P", "contract": 1, "builds_on": "none", "thumbnail": "{thumbnail}"}}"#
+        );
+        let mut all = vec![
+            ("pack.json", manifest.as_bytes()),
+            ("table.css", b"a{background:url(named.png)}"),
+            ("named.png", PNG),
+        ];
+        all.extend(entries);
+        Ok(AssetPack::open(zip_of(&all)?, &HOST))
+    }
+
+    /// A PNG of 32 by 18 pixels.
+    #[cfg(not(target_arch = "wasm32"))]
+    const PNG: &[u8] = include_bytes!("../test-data/picture/truecolor.png");
+
+    // The picture a manifest names is the pack's, whether or not its
+    // stylesheet names it too, and by its bytes, not its name.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_reads_the_thumbnail_the_manifest_names() -> Result<(), Box<dyn std::error::Error>> {
+        let webp: &[u8] = include_bytes!("../test-data/picture/lossy.webp");
+        for (name, media_type, bytes) in [
+            ("art/unnamed.webp", "image/webp", webp),
+            ("webp.png", "image/webp", webp),
+            ("named.png", "image/png", PNG),
+        ] {
+            let entries = [("art/unnamed.webp", webp), ("webp.png", webp)];
+            let pack = pack_pictured(name, &entries)??;
+            let picture = pack.thumbnail().ok_or("a thumbnail")?;
+            assert_eq!(picture.media_type(), media_type, "{name}");
+            assert_eq!(picture.bytes(), bytes, "{name}");
+            assert_eq!((picture.width(), picture.height()), (32, 18), "{name}");
+            let manifest = pack.manifest().ok_or("a manifest")?;
+            assert_eq!(manifest.thumbnail(), Some(name));
+            assert!(manifest.unknown_keys().is_empty());
+            assert!(pack.data().starts_with("a{background:url(data:"));
+        }
+        Ok(())
+    }
+
+    // A thumbnail is named exactly, as every entry is, and must be a whole
+    // picture of a listed format, within the limit of an entry. The error
+    // names the key.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_refuses_a_bad_thumbnail() -> Result<(), Box<dyn std::error::Error>> {
+        for absent in ["absent.png", "Named.png", "./named.png", "named.png#a", ""] {
+            let refused = pack_pictured(absent, &[])?.err().ok_or("a refusal")?;
+            assert!(
+                matches!(&refused, Error::ThumbnailNotFound(name) if name == absent),
+                "{refused}"
+            );
+            assert!(refused.to_string().contains("`thumbnail`"));
+        }
+
+        let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        for (thumbnail, entries) in [
+            ("svg.png", [("svg.png", svg)].as_slice()),
+            ("table.css", &[]),
+        ] {
+            let refused = pack_pictured(thumbnail, entries)?
+                .err()
+                .ok_or("a refusal")?;
+            assert!(
+                matches!(&refused, Error::ThumbnailNotAPicture(name) if name == thumbnail),
+                "{refused}"
+            );
+            assert!(refused.to_string().contains("`thumbnail`"));
+        }
+
+        let cut = &PNG[..PNG.len() / 2];
+        let refused = pack_pictured("cut.png", &[("cut.png", cut)])?
+            .err()
+            .ok_or("a refusal")?;
+        assert!(
+            matches!(
+                &refused,
+                Error::ThumbnailDamaged { name, media_type: "image/png" } if name == "cut.png"
+            ),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("`thumbnail`"));
+
+        let mut big = PNG.to_vec();
+        big.resize(usize::try_from(MAX_ENTRY_BYTES)? + 1, 0);
+        assert!(matches!(
+            pack_pictured("big.png", &[("big.png", &big)])?,
+            Err(Error::EntryTooLarge { name, .. }) if name == "big.png"
+        ));
+        Ok(())
+    }
+
+    // A pack may name no picture, and only `open` reads one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pack_may_have_no_thumbnail() -> Result<(), Box<dyn std::error::Error>> {
+        let css: (&str, &[u8]) = ("table.css", b"a{color:red}");
+        let bare = manifest_naming("table.css");
+        let pictured =
+            r#"{"name": "P", "contract": 1, "builds_on": "none", "thumbnail": "absent.png"}"#;
+        for pack in [
+            AssetPack::from_css("a{color:red}", "table.css")?,
+            AssetPack::open(zip_of(&[css])?, &HOST)?,
+            AssetPack::open(zip_of(&[("pack.json", bare.as_bytes()), css])?, &HOST)?,
+            AssetPack::new(
+                zip_of(&[("pack.json", pictured.as_bytes()), css])?,
+                "table.css",
+            )?,
+        ] {
+            assert_eq!(pack.data(), "a{color:red}");
+            assert!(pack.thumbnail().is_none());
+        }
         Ok(())
     }
 
