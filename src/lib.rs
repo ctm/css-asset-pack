@@ -321,6 +321,7 @@ fn syntax_error(error: LightningCssError<ParserError>, filename: &str) -> CssSyn
 /// `mask-composite` that allows none. Keep this sorted.
 pub const KNOWN_UNLISTED_PROPERTIES: &[&str] = &[
     "-ms-overflow-style",
+    "-webkit-line-clamp",
     "-webkit-mask-composite",
     "anchor-name",
     "border-collapse",
@@ -2309,6 +2310,40 @@ mod tests {
                 "box-shadow: inset 0 0 0 2px gold, 0 2px 6px rgb(0 0 0 / 50%)",
                 None,
             ),
+        ] {
+            let css = format!("a {{ {declaration} }}");
+            match (check_css(&css, "table.css"), expected) {
+                (Ok(()), None) => {}
+                (Err(error), Some(message)) if error.message == message => {}
+                (got, expected) => {
+                    return Err(format!("{css}: expected {expected:?}, got {got:?}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // What the declaration check makes of the three declarations that cut a
+    // text off after a number of lines, and of a near miss of each: `None`
+    // expects the declaration to pass, `Some` the exact message. Of the three
+    // names lightningcss lacks only `-webkit-line-clamp`, which
+    // KNOWN_UNLISTED_PROPERTIES lists.
+    #[test]
+    fn checks_the_declarations_of_a_line_clamp() -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = |name: &str| Some(UNKNOWN_COLR.replace("colr", name));
+        for (declaration, expected) in [
+            ("display: -webkit-box", None),
+            (
+                "display: -webkit-boxx",
+                Some("unparseable value for `display`: `-webkit-boxx`".to_string()),
+            ),
+            ("-webkit-box-orient: vertical", None),
+            (
+                "-webkit-box-orientt: vertical",
+                unknown("-webkit-box-orientt"),
+            ),
+            ("-webkit-line-clamp: 2", None),
+            ("-webkit-line-clmap: 2", unknown("-webkit-line-clmap")),
         ] {
             let css = format!("a {{ {declaration} }}");
             match (check_css(&css, "table.css"), expected) {
